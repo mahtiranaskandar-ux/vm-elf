@@ -3,10 +3,10 @@ name: Ghidra Kernel Reverse Engineering
 on:
   workflow_dispatch:
     inputs:
-      target_func:
-        description: 'اسم الدالة أو عنوانها السداسي عشري (مثال: start_kernel أو 0xffffffc010123456)'
+      search_query:
+        description: 'كلمة للبحث في الدوال (مثل: cred أو prepare_creds) أو عنوان hex'
         required: true
-        default: 'start_kernel'
+        default: 'cred'
       processor:
         description: 'معمارية المعالج في Ghidra'
         required: true
@@ -45,12 +45,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/ghidra
-          key: ghidra-11.3.1-ubuntu
+          key: ghidra-latest-ubuntu
 
       - name: 5. Download & Install Ghidra
         if: steps.ghidra-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          wget -q https://github.com -O /tmp/ghidra.zip
+          gh release download -R NationalSecurityAgency/ghidra -p "ghidra_*_PUBLIC_*.zip" -O /tmp/ghidra.zip
           unzip -q /tmp/ghidra.zip -d /tmp/ghidra_extract
           mkdir -p ~/ghidra
           mv /tmp/ghidra_extract/ghidra_*/* ~/ghidra/
@@ -67,7 +69,7 @@ jobs:
             exit 1
           fi
 
-      - name: 7. Run Ghidra Headless Analysis & Extract Offsets
+      - name: 7. Run Ghidra Headless Analysis
         env:
           _JAVA_OPTIONS: "-Xmx12G"
         run: |
@@ -77,11 +79,11 @@ jobs:
             -processor "${{ github.event.inputs.processor }}" \
             -analysisTimeoutPerFile "${{ github.event.inputs.analysis_timeout }}" \
             -scriptPath ./scripts \
-            -postScript analyze_kernel.py "${{ github.event.inputs.target_func }}"
+            -postScript analyze_kernel.py "${{ github.event.inputs.search_query }}"
 
       - name: 8. Upload Analysis Results (Artifacts)
         uses: actions/upload-artifact@v4
         with:
-          name: ghidra-analysis-${{ github.event.inputs.target_func }}
+          name: ghidra-results-${{ github.event.inputs.search_query }}
           path: /tmp/ghidra_out/*
           if-no-files-found: warn
