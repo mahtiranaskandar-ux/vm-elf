@@ -28,13 +28,13 @@ name: Ghidra Kernel Reverse Engineering
       call_depth:
         description: "Call graph expansion depth"
         required: true
-        default: "2"
+        default: "1"
         type: string
 
       max_decompile:
         description: "Maximum functions to decompile"
         required: true
-        default: "100"
+        default: "30"
         type: string
 
 permissions:
