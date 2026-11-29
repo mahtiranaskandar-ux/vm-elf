@@ -1,311 +1,348 @@
 name: Ghidra Kernel Reverse Engineering
 
 on:
-  workflow_dispatch:
-    inputs:
-      search_query:
-        description: "Function, symbol, structure, or hexadecimal address"
-        required: true
-        default: "cred"
-        type: string
+workflow_dispatch:
+inputs:
+search_query:
+description: "Function, symbol, structure, or hexadecimal address"
+required: true
+default: "cred"
+type: string
 
-      processor:
-        description: "Processor architecture"
-        required: true
-        type: choice
-        default: "AARCH64:LE:64:v8A"
-        options:
-          - "AARCH64:LE:64:v8A"
-          - "x86:LE:64:default"
-          - "ARM:LE:32:v8"
+  processor:
+    description: "Processor architecture"
+    required: true
+    type: choice
+    default: "AARCH64:LE:64:v8A"
+    options:
+      - "AARCH64:LE:64:v8A"
+      - "x86:LE:64:default"
+      - "ARM:LE:32:v8"
 
-      analysis_timeout:
-        description: "Analysis timeout in seconds"
-        required: true
-        default: "600"
-        type: string
+  analysis_timeout:
+    description: "Analysis timeout in seconds"
+    required: true
+    default: "600"
+    type: string
+
+  call_depth:
+    description: "Call graph expansion depth"
+    required: true
+    default: "2"
+    type: string
+
+  max_decompile:
+    description: "Maximum functions to decompile"
+    required: true
+    default: "100"
+    type: string
 
 permissions:
-  contents: read
+contents: read
 
 jobs:
-  reverse-engineer:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+reverse-engineer:
+runs-on: ubuntu-latest
+timeout-minutes: 120
 
+env:
+  GHIDRA_HOME: /tmp/ghidra
+  PROJECT_DIR: /tmp/ghidra_project
+  OUT_DIR: /tmp/ghidra_out
+
+steps:
+  - name: Checkout repository
+    uses: actions/checkout@v4
+
+  - name: Install dependencies
+    shell: bash
+    run: |
+      set -euo pipefail
+      sudo apt-get update
+      sudo apt-get install -y gh unzip xz-utils file binutils
+
+  - name: Set up Java 21
+    uses: actions/setup-java@v4
+    with:
+      distribution: temurin
+      java-version: "21"
+
+  - name: Verify Java
+    shell: bash
+    run: |
+      set -euo pipefail
+      java -version
+      echo "JAVA_HOME=$JAVA_HOME"
+
+  - name: Download and install Ghidra
+    shell: bash
     env:
-      GHIDRA_HOME: /tmp/ghidra
-      PROJECT_DIR: /tmp/ghidra_project
-      OUT_DIR: /tmp/ghidra_out
+      GH_TOKEN: ${{ github.token }}
+    run: |
+      set -euo pipefail
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      DOWNLOAD_DIR="/tmp/ghidra_download"
+      EXTRACT_DIR="/tmp/ghidra_extract"
 
-      - name: Install dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y gh unzip xz-utils file binutils
+      mkdir -p "$DOWNLOAD_DIR" "$EXTRACT_DIR"
 
-      - name: Set up Java 25
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "25"
+      gh release download \
+        --repo NationalSecurityAgency/ghidra \
+        --pattern 'ghidra_*_PUBLIC_*.zip' \
+        --dir "$DOWNLOAD_DIR"
 
-      - name: Verify Java
-        shell: bash
-        run: |
-          set -euo pipefail
-          java -version
-          echo "JAVA_HOME=$JAVA_HOME"
+      mapfile -t ARCHIVES < <(
+        find "$DOWNLOAD_DIR" -maxdepth 1 \
+          -type f -name 'ghidra_*_PUBLIC_*.zip'
+      )
 
-      - name: Download and install Ghidra
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
+      if [ "${#ARCHIVES[@]}" -ne 1 ]; then
+        echo "::error::Expected exactly one Ghidra release ZIP."
+        find "$DOWNLOAD_DIR" -maxdepth 2 -type f -print
+        exit 1
+      fi
 
-          DOWNLOAD_DIR="/tmp/ghidra_download"
-          EXTRACT_DIR="/tmp/ghidra_extract"
+      ARCHIVE="${ARCHIVES[0]}"
+      echo "Extracting: $ARCHIVE"
+      unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
 
-          mkdir -p "$DOWNLOAD_DIR" "$EXTRACT_DIR"
+      mapfile -t LAUNCHERS < <(
+        find "$EXTRACT_DIR" -type f \
+          -path '*/support/analyzeHeadless'
+      )
 
-          gh release download \
-            --repo NationalSecurityAgency/ghidra \
-            --pattern 'ghidra_*_PUBLIC_*.zip' \
-            --dir "$DOWNLOAD_DIR"
+      if [ "${#LAUNCHERS[@]}" -ne 1 ]; then
+        echo "::error::Cannot identify Ghidra installation directory."
+        find "$EXTRACT_DIR" -maxdepth 5 -type f -print
+        exit 1
+      fi
 
-          mapfile -t ARCHIVES < <(
-            find "$DOWNLOAD_DIR" -maxdepth 1 \
-              -type f -name 'ghidra_*_PUBLIC_*.zip'
-          )
+      SOURCE_ROOT="${LAUNCHERS[0]%/support/analyzeHeadless}"
 
-          if [ "${#ARCHIVES[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one Ghidra release ZIP."
-            find "$DOWNLOAD_DIR" -maxdepth 2 -type f -print
-            exit 1
-          fi
+      mkdir -p "$GHIDRA_HOME"
+      cp -a "$SOURCE_ROOT/." "$GHIDRA_HOME/"
+      chmod +x "$GHIDRA_HOME/support/analyzeHeadless"
 
-          ARCHIVE="${ARCHIVES[0]}"
-          echo "Extracting: $ARCHIVE"
+      test -f "$GHIDRA_HOME/support/analyzeHeadless"
 
-          unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+      echo "Ghidra installed at: $GHIDRA_HOME"
+      "$GHIDRA_HOME/support/analyzeHeadless" \
+        -help > /tmp/ghidra_help.txt 2>&1 || true
 
-          mapfile -t LAUNCHERS < <(
-            find "$EXTRACT_DIR" -type f \
-              -path '*/support/analyzeHeadless'
-          )
+      echo "Headless launcher check completed."
 
-          if [ "${#LAUNCHERS[@]}" -ne 1 ]; then
-            echo "::error::Cannot identify Ghidra installation directory."
-            find "$EXTRACT_DIR" -maxdepth 5 -type f -print
-            exit 1
-          fi
+  - name: Validate analysis files
+    shell: bash
+    run: |
+      set -euo pipefail
 
-          SOURCE_ROOT="${LAUNCHERS[0]%/support/analyzeHeadless}"
+      SCRIPT="$GITHUB_WORKSPACE/scripts/AnalyzeKernel.java"
+      ELF="$GITHUB_WORKSPACE/vmlinux.elf"
+      XZ="$GITHUB_WORKSPACE/vmlinux.elf.xz"
 
-          mkdir -p "$GHIDRA_HOME"
-          cp -a "$SOURCE_ROOT/." "$GHIDRA_HOME/"
-          chmod +x "$GHIDRA_HOME/support/analyzeHeadless"
+      mkdir -p "$PROJECT_DIR" "$OUT_DIR"
 
-          test -f "$GHIDRA_HOME/support/analyzeHeadless"
+      if [ ! -f "$SCRIPT" ]; then
+        echo "::error::Missing scripts/AnalyzeKernel.java"
+        find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -print
+        exit 1
+      fi
 
-          echo "Ghidra installed at: $GHIDRA_HOME"
-          "$GHIDRA_HOME/support/analyzeHeadless" \
-            -help > /tmp/ghidra_help.txt 2>&1 || true
-          echo "Headless launcher check completed."
+      if [ ! -f "$ELF" ]; then
+        if [ -f "$XZ" ]; then
+          echo "Decompressing vmlinux.elf.xz"
+          xz -dk "$XZ"
+        else
+          echo "::error::Missing vmlinux.elf or vmlinux.elf.xz"
+          exit 1
+        fi
+      fi
 
-      - name: Validate analysis files
-        shell: bash
-        run: |
-          set -euo pipefail
+      echo "=== Kernel file ==="
+      file "$ELF"
+      ls -lh "$ELF"
 
-          SCRIPT="$GITHUB_WORKSPACE/scripts/AnalyzeKernel.java"
-          ELF="$GITHUB_WORKSPACE/vmlinux.elf"
-          XZ="$GITHUB_WORKSPACE/vmlinux.elf.xz"
+      echo "=== ELF header ==="
+      readelf -h "$ELF"
 
-          mkdir -p "$PROJECT_DIR" "$OUT_DIR"
+      echo "=== ELF segments ==="
+      readelf -lW "$ELF"
 
-          if [ ! -f "$SCRIPT" ]; then
-            echo "::error::Missing scripts/AnalyzeKernel.java"
-            find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -print
-            exit 1
-          fi
+      echo "=== Analysis script ==="
+      ls -l "$SCRIPT"
 
-          if [ ! -f "$ELF" ]; then
-            if [ -f "$XZ" ]; then
-              echo "Decompressing vmlinux.elf.xz"
-              xz -dk "$XZ"
-            else
-              echo "::error::Missing vmlinux.elf or vmlinux.elf.xz"
-              exit 1
-            fi
-          fi
+  - name: Validate workflow inputs
+    shell: bash
+    env:
+      SEARCH_QUERY: ${{ inputs.search_query }}
+      PROCESSOR: ${{ inputs.processor }}
+      ANALYSIS_TIMEOUT: ${{ inputs.analysis_timeout }}
+      CALL_DEPTH: ${{ inputs.call_depth }}
+      MAX_DECOMPILE: ${{ inputs.max_decompile }}
+    run: |
+      set -euo pipefail
 
-          echo "=== Kernel file ==="
-          file "$ELF"
-          ls -lh "$ELF"
+      if [ -z "$SEARCH_QUERY" ]; then
+        echo "::error::Search query cannot be empty."
+        exit 1
+      fi
 
-          echo "=== ELF header ==="
-          readelf -h "$ELF"
+      if [[ ! "$ANALYSIS_TIMEOUT" =~ ^[0-9]+$ ]] ||
+         [ "$ANALYSIS_TIMEOUT" -lt 1 ]; then
+        echo "::error::Timeout must be a positive integer."
+        exit 1
+      fi
 
-          echo "=== ELF segments ==="
-          readelf -lW "$ELF"
+      if [[ ! "$CALL_DEPTH" =~ ^[0-9]+$ ]] ||
+         [ "$CALL_DEPTH" -gt 10 ]; then
+        echo "::error::Call depth must be between 0 and 10."
+        exit 1
+      fi
 
-          echo "=== Analysis script ==="
-          ls -l "$SCRIPT"
+      if [[ ! "$MAX_DECOMPILE" =~ ^[0-9]+$ ]] ||
+         [ "$MAX_DECOMPILE" -lt 1 ] ||
+         [ "$MAX_DECOMPILE" -gt 10000 ]; then
+        echo "::error::Max decompile must be between 1 and 10000."
+        exit 1
+      fi
 
-      - name: Validate workflow inputs
-        shell: bash
-        env:
-          SEARCH_QUERY: ${{ inputs.search_query }}
-          PROCESSOR: ${{ inputs.processor }}
-          ANALYSIS_TIMEOUT: ${{ inputs.analysis_timeout }}
-        run: |
-          set -euo pipefail
+      case "$PROCESSOR" in
+        "AARCH64:LE:64:v8A"|"x86:LE:64:default"|"ARM:LE:32:v8")
+          ;;
+        *)
+          echo "::error::Unsupported processor: $PROCESSOR"
+          exit 1
+          ;;
+      esac
 
-          if [ -z "$SEARCH_QUERY" ]; then
-            echo "::error::Search query cannot be empty."
-            exit 1
-          fi
+      echo "Search query: $SEARCH_QUERY"
+      echo "Processor: $PROCESSOR"
+      echo "Timeout: $ANALYSIS_TIMEOUT"
+      echo "Call depth: $CALL_DEPTH"
+      echo "Max decompile: $MAX_DECOMPILE"
 
-          if [[ ! "$ANALYSIS_TIMEOUT" =~ ^[0-9]+$ ]] ||
-             [ "$ANALYSIS_TIMEOUT" -lt 1 ]; then
-            echo "::error::Timeout must be a positive integer."
-            exit 1
-          fi
+  - name: Run Ghidra headless analysis
+    shell: bash
+    env:
+      SEARCH_QUERY: ${{ inputs.search_query }}
+      PROCESSOR: ${{ inputs.processor }}
+      ANALYSIS_TIMEOUT: ${{ inputs.analysis_timeout }}
+      CALL_DEPTH: ${{ inputs.call_depth }}
+      MAX_DECOMPILE: ${{ inputs.max_decompile }}
+      _JAVA_OPTIONS: "-Xmx4G"
+    run: |
+      set -euo pipefail
 
-          case "$PROCESSOR" in
-            "AARCH64:LE:64:v8A"|"x86:LE:64:default"|"ARM:LE:32:v8")
-              ;;
-            *)
-              echo "::error::Unsupported processor: $PROCESSOR"
-              exit 1
-              ;;
-          esac
+      mkdir -p "$PROJECT_DIR" "$OUT_DIR"
 
-          echo "Search query: $SEARCH_QUERY"
-          echo "Processor: $PROCESSOR"
-          echo "Timeout: $ANALYSIS_TIMEOUT seconds"
+      LOG="$OUT_DIR/ghidra.log"
+      SCRIPT_LOG="$OUT_DIR/script.log"
+      CONSOLE_LOG="$OUT_DIR/console.log"
 
-      - name: Run Ghidra headless analysis
-        shell: bash
-        env:
-          SEARCH_QUERY: ${{ inputs.search_query }}
-          PROCESSOR: ${{ inputs.processor }}
-          ANALYSIS_TIMEOUT: ${{ inputs.analysis_timeout }}
-          _JAVA_OPTIONS: "-Xmx4G"
-        run: |
-          set -euo pipefail
+      touch "$LOG" "$SCRIPT_LOG" "$CONSOLE_LOG"
 
-          mkdir -p "$PROJECT_DIR" "$OUT_DIR"
+      echo "=========================================="
+      echo "Starting Ghidra kernel analysis"
+      echo "Started at: $(date -u)"
+      echo "Search query: $SEARCH_QUERY"
+      echo "Processor: $PROCESSOR"
+      echo "Timeout: $ANALYSIS_TIMEOUT seconds"
+      echo "Call depth: $CALL_DEPTH"
+      echo "Max decompile: $MAX_DECOMPILE"
+      echo "=========================================="
 
-          LOG="$OUT_DIR/ghidra.log"
-          SCRIPT_LOG="$OUT_DIR/script.log"
-          CONSOLE_LOG="$OUT_DIR/console.log"
+      set +e
 
-          touch "$LOG" "$SCRIPT_LOG" "$CONSOLE_LOG"
+      "$GHIDRA_HOME/support/analyzeHeadless" \
+        "$PROJECT_DIR" \
+        KernelProj \
+        -import "$GITHUB_WORKSPACE/vmlinux.elf" \
+        -processor "$PROCESSOR" \
+        -analysisTimeoutPerFile "$ANALYSIS_TIMEOUT" \
+        -scriptPath "$GITHUB_WORKSPACE/scripts" \
+        -scriptlog "$SCRIPT_LOG" \
+        -log "$LOG" \
+        -postScript AnalyzeKernel.java \
+          "$SEARCH_QUERY" \
+          "$OUT_DIR" \
+          "$CALL_DEPTH" \
+          "$MAX_DECOMPILE" \
+        2>&1 | tee "$CONSOLE_LOG"
 
-          echo "=========================================="
-          echo "Starting Ghidra kernel analysis"
-          echo "Started at: $(date -u)"
-          echo "Search query: $SEARCH_QUERY"
-          echo "Processor: $PROCESSOR"
-          echo "Timeout: $ANALYSIS_TIMEOUT seconds"
-          echo "=========================================="
+      STATUS=${PIPESTATUS[0]}
 
-          set +e
+      set -e
 
-          "$GHIDRA_HOME/support/analyzeHeadless" \
-            "$PROJECT_DIR" \
-            KernelProj \
-            -import "$GITHUB_WORKSPACE/vmlinux.elf" \
-            -processor "$PROCESSOR" \
-            -analysisTimeoutPerFile "$ANALYSIS_TIMEOUT" \
-            -scriptPath "$GITHUB_WORKSPACE/scripts" \
-            -scriptlog "$SCRIPT_LOG" \
-            -log "$LOG" \
-            -postScript AnalyzeKernel.java "$SEARCH_QUERY" \
-            2>&1 | tee "$CONSOLE_LOG"
+      echo "=========================================="
+      echo "Ghidra exit code: $STATUS"
+      echo "Finished at: $(date -u)"
+      echo "=========================================="
 
-          STATUS=${PIPESTATUS[0]}
+      echo "=== Recent Ghidra log ==="
+      tail -n 100 "$LOG" || true
 
-          set -e
+      echo "=== Recent script log ==="
+      tail -n 100 "$SCRIPT_LOG" || true
 
-          echo "=========================================="
-          echo "Ghidra exit code: $STATUS"
-          echo "Finished at: $(date -u)"
-          echo "=========================================="
+      if [ "$STATUS" -ne 0 ]; then
+        echo "::error::Ghidra analysis failed with exit code $STATUS."
+        exit "$STATUS"
+      fi
 
-          echo "=== Recent Ghidra log ==="
-          tail -n 100 "$LOG" || true
+  - name: Collect diagnostic logs
+    if: always()
+    shell: bash
+    run: |
+      set +e
 
-          echo "=== Recent script log ==="
-          tail -n 100 "$SCRIPT_LOG" || true
+      mkdir -p "$OUT_DIR"
 
-          if [ "$STATUS" -ne 0 ]; then
-            echo "::error::Ghidra analysis failed with exit code $STATUS."
-            exit "$STATUS"
-          fi
+      {
+        echo "=== UTC date ==="
+        date -u
 
-      - name: Collect diagnostic logs
-        if: always()
-        shell: bash
-        run: |
-          set +e
+        echo
+        echo "=== Java version ==="
+        java -version 2>&1
 
-          mkdir -p "$OUT_DIR"
+        echo
+        echo "=== Ghidra launcher ==="
+        ls -l "$GHIDRA_HOME/support/analyzeHeadless" 2>&1
 
-          {
-            echo "=== UTC date ==="
-            date -u
+        echo
+        echo "=== Kernel file ==="
+        ls -lh "$GITHUB_WORKSPACE/vmlinux.elf" 2>&1
 
-            echo
-            echo "=== Java version ==="
-            java -version 2>&1
+        echo
+        echo "=== Output files ==="
+        find "$OUT_DIR" -maxdepth 2 -type f \
+          -printf '%p (%s bytes)\n'
+      } > "$OUT_DIR/diagnostics.txt" 2>&1
 
-            echo
-            echo "=== Ghidra launcher ==="
-            ls -l "$GHIDRA_HOME/support/analyzeHeadless" 2>&1
+      grep -n -C 3 -E \
+        'WARN|ERROR|Exception|Unable to read bytes|Decompiling|DWARF' \
+        "$OUT_DIR/ghidra.log" \
+        "$OUT_DIR/script.log" \
+        "$OUT_DIR/console.log" \
+        > "$OUT_DIR/warnings.txt" 2>/dev/null || true
 
-            echo
-            echo "=== Kernel file ==="
-            ls -lh "$GITHUB_WORKSPACE/vmlinux.elf" 2>&1
+      echo "Diagnostic logs collected."
+      exit 0
 
-            echo
-            echo "=== Output files ==="
-            find "$OUT_DIR" -maxdepth 2 -type f \
-              -printf '%p (%s bytes)\n'
-          } > "$OUT_DIR/diagnostics.txt" 2>&1
+  - name: Upload analysis results
+    if: always()
+    uses: actions/upload-artifact@v4
+    with:
+      name: ghidra-kernel-results
+      path: /tmp/ghidra_out/
+      if-no-files-found: warn
+      retention-days: 14
 
-          grep -n -C 3 -E \
-            'WARN|ERROR|Exception|Unable to read bytes|Decompiling|DWARF' \
-            "$OUT_DIR/ghidra.log" \
-            "$OUT_DIR/script.log" \
-            "$OUT_DIR/console.log" \
-            > "$OUT_DIR/warnings.txt" 2>/dev/null || true
-
-          echo "Diagnostic logs collected."
-          exit 0
-
-      - name: Upload analysis results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ghidra-kernel-results
-          path: /tmp/ghidra_out/
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Upload Ghidra project
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ghidra-kernel-project
-          path: /tmp/ghidra_project/
-          if-no-files-found: warn
-          retention-days: 7
+  - name: Upload Ghidra project
+    if: always()
+    uses: actions/upload-artifact@v4
+    with:
+      name: ghidra-kernel-project
+      path: /tmp/ghidra_project/
+      if-no-files-found: warn
+      retention-days: 7
