@@ -1,841 +1,630 @@
 
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileWriter;
+import java.io.IOException;
 import java.io.PrintWriter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
-import ghidra.program.model.data.DataType;
-import ghidra.program.model.data.DataTypeComponent;
-import ghidra.program.model.data.DataTypeManager;
-import ghidra.program.model.data.Structure;
 import ghidra.program.model.listing.Function;
-import ghidra.program.model.listing.FunctionManager;
+import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.InstructionIterator;
 import ghidra.program.model.listing.Listing;
-import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.Reference;
+import ghidra.program.model.symbol.ReferenceIterator;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolIterator;
+import ghidra.util.exception.CancelledException;
 
 public class AnalyzeKernel extends GhidraScript {
 
-    private static final String OUT_DIR = "/tmp/ghidra_out/";
+    private File outputDir;
+    private String query;
+    private int callDepth;
+    private int maxDecompile;
 
-    // Maximum number of functions collected through call-graph expansion.
-    private static final int MAX_ANALYSIS_FUNCTIONS = 500;
+    private final Map<String, Function> selectedFunctions =
+        new LinkedHashMap<>();
 
-    // Expand callers and callees this many levels from matching functions.
-    private static final int CALL_GRAPH_DEPTH = 2;
+    private final Set<String> seedFunctions =
+        new LinkedHashSet<>();
 
-    // Maximum references printed for any one matching symbol.
-    private static final int MAX_REFS_PER_SYMBOL = 200;
+    private final Set<String> matchedSymbolAddresses =
+        new LinkedHashSet<>();
+
+    private final Set<String> visitedEdges =
+        new LinkedHashSet<>();
+
+    private PrintWriter symbolsOut;
+    private PrintWriter refsOut;
+    private PrintWriter graphOut;
+    private PrintWriter functionsOut;
+    private PrintWriter decompileOut;
+    private PrintWriter errorsOut;
+    private PrintWriter memoryOut;
 
     @Override
     public void run() throws Exception {
 
         String[] args = getScriptArgs();
 
-        if (args == null || args.length == 0) {
-            println("Usage: AnalyzeKernel.java <query>");
-            println("Examples: cred | commit_creds | init_cred");
-            println("Address example: 0xffffffc008185f4c");
-            return;
+        query = args.length > 0 && !args[0].trim().isEmpty()
+            ? args[0].trim()
+            : "cred";
+
+        String outputPath = args.length > 1
+            ? args[1]
+            : "/tmp/ghidra_kernel_report";
+
+        callDepth = parseInt(args, 2, 2, 0, 10);
+        maxDecompile = parseInt(args, 3, 100, 1, 10000);
+
+        outputDir = new File(outputPath);
+
+        if (!outputDir.exists() && !outputDir.mkdirs()) {
+            throw new IOException(
+                "Cannot create output directory: " + outputDir);
         }
 
-        String query = String.join(" ", args).trim();
+        openReports();
 
-        if (query.isEmpty()) {
-            printerr("Empty search query.");
-            return;
-        }
-
-        File outDir = new File(OUT_DIR);
-
-        if (!outDir.exists() && !outDir.mkdirs()) {
-            printerr("Cannot create output directory: " + OUT_DIR);
-            return;
-        }
-
-        FunctionManager fm = currentProgram.getFunctionManager();
-        DataTypeManager dtm = currentProgram.getDataTypeManager();
-        Memory memory = currentProgram.getMemory();
-        Listing listing = currentProgram.getListing();
-        Address imageBaseAddress = currentProgram.getImageBase();
-        long imageBase = imageBaseAddress.getOffset();
-
-        println("======================================");
-        println("KERNEL ANALYSIS");
-        println("Query: " + query);
-        println("Program: " + currentProgram.getName());
-        println("Image Base: " + imageBaseAddress);
-        println("Output: " + OUT_DIR);
-        println("Call graph depth: " + CALL_GRAPH_DEPTH);
-        println("Function cap: " + MAX_ANALYSIS_FUNCTIONS);
-        println("======================================");
-
-        writeMemoryReport(memory, imageBaseAddress, outDir);
-
-        // 1. Find functions matching the query or address.
-        List<Function> matchedFuncs = findFunctions(
-            query, fm, memory
-        );
-
-        matchedFuncs.sort(
-            Comparator.comparing(
-                (Function f) -> !f.getName().equalsIgnoreCase(query)
-            ).thenComparing(f -> f.getEntryPoint())
-        );
-
-        // 2. Find matching structures.
-        List<Structure> matchedStructs = findStructures(dtm, query);
-
-        // 3. Find matching symbols and references to their addresses.
-        List<Symbol> matchedSymbols = findSymbols(query);
-
-        // 4. Expand through callers and callees.
-        List<Function> analysisFuncs = expandCallGraph(
-            matchedFuncs, fm, CALL_GRAPH_DEPTH
-        );
-
-        println("Direct function matches: " + matchedFuncs.size());
-        println("Matching structures: " + matchedStructs.size());
-        println("Matching symbols: " + matchedSymbols.size());
-        println("Functions in expanded graph: " + analysisFuncs.size());
-
-        // 5. Write reports.
-        writeMainReport(
-            new File(outDir, "report.txt"),
-            query,
-            imageBaseAddress,
-            imageBase,
-            matchedFuncs,
-            analysisFuncs,
-            matchedStructs,
-            matchedSymbols,
-            fm
-        );
-
-        writeSymbolReferenceReport(
-            new File(outDir, "symbol_references.txt"),
-            matchedSymbols,
-            fm,
-            imageBase
-        );
-
-        writeCallGraphReport(
-            new File(outDir, "call_graph.txt"),
-            analysisFuncs,
-            fm,
-            imageBase
-        );
-
-        // 6. Decompile and export assembly.
-        int exportedC = 0;
-        int exportedAsm = 0;
-        int failedC = 0;
-        int failedAsm = 0;
-
-        DecompInterface ifc = new DecompInterface();
+        println("================================================");
+        println("[START] Kernel analysis");
+        println("[QUERY] " + query);
+        println("[PROGRAM] " + currentProgram.getName());
+        println("[OUTPUT] " + outputDir.getAbsolutePath());
+        println("[CALL_DEPTH] " + callDepth);
+        println("[MAX_DECOMPILE] " + maxDecompile);
+        println("================================================");
 
         try {
-            if (!ifc.openProgram(currentProgram)) {
-                printerr("Decompiler could not open the program.");
-                printerr(ifc.getLastMessage());
-                return;
-            }
+            reportProgramMemory();
+            findMatchingSymbols();
+            findMatchingFunctions();
+            expandCallGraph();
+            writeCallGraphEdges();
+            writeFunctionDisassembly();
+            decompileSelectedFunctions();
 
-            for (int i = 0; i < analysisFuncs.size(); i++) {
-                monitor.checkCancelled();
-
-                Function f = analysisFuncs.get(i);
-                String name = f.getName();
-                String safeName = name.replaceAll(
-                    "[^a-zA-Z0-9._-]", "_"
-                );
-
-                String prefix = String.format(
-                    "%04d_%s_%s",
-                    i + 1,
-                    safeName,
-                    f.getEntryPoint().toString().replace(':', '_')
-                );
-
-                println(
-                    "[" + (i + 1) + "/" + analysisFuncs.size() +
-                    "] " + name + " @ " + f.getEntryPoint()
-                );
-
-                // Export decompiled C.
-                File cFile = new File(
-                    outDir, prefix + "_decompiled.c"
-                );
-
-                try (PrintWriter cf = new PrintWriter(
-                        new FileWriter(cFile))) {
-
-                    DecompileResults res =
-                        ifc.decompileFunction(f, 120, monitor);
-
-                    if (res != null &&
-                        res.decompileCompleted() &&
-                        res.getDecompiledFunction() != null) {
-
-                        cf.println(
-                            res.getDecompiledFunction().getC()
-                        );
-                        exportedC++;
-
-                    } else {
-                        String reason = res == null
-                            ? "Decompiler returned null."
-                            : res.getErrorMessage();
-
-                        cf.println("DECOMPILATION FAILED");
-                        cf.println("Function: " + name);
-                        cf.println("Entry: " + f.getEntryPoint());
-                        cf.println("Reason: " + reason);
-                        failedC++;
-                    }
-
-                } catch (Exception e) {
-                    failedC++;
-                    println("C export failed: " + name +
-                        " : " + e.getMessage());
-                }
-
-                // Export disassembly.
-                File asmFile = new File(
-                    outDir, prefix + "_asm.txt"
-                );
-
-                try (PrintWriter af = new PrintWriter(
-                        new FileWriter(asmFile))) {
-
-                    af.println("Function: " + name);
-                    af.println("Entry: " + f.getEntryPoint());
-                    af.println("Image Base: " + imageBaseAddress);
-                    af.printf(
-                        "Image Offset: 0x%x%n",
-                        f.getEntryPoint().getOffset() - imageBase
-                    );
-                    af.println("Body: " + f.getBody());
-                    af.println();
-
-                    InstructionIterator iter =
-                        listing.getInstructions(f.getBody(), true);
-
-                    while (iter.hasNext()) {
-                        monitor.checkCancelled();
-                        Instruction inst = iter.next();
-
-                        af.printf(
-                            "%s | %s%n",
-                            inst.getAddress(),
-                            inst.toString()
-                        );
-                    }
-
-                    exportedAsm++;
-
-                } catch (Exception e) {
-                    failedAsm++;
-                    println("Assembly export failed: " + name +
-                        " : " + e.getMessage());
-                }
-            }
+            println("[DONE] Reports written to: "
+                + outputDir.getAbsolutePath());
 
         } finally {
-            ifc.dispose();
+            closeReports();
         }
-
-        // 7. Export statistics.
-        File statsFile = new File(
-            outDir, "export_summary.txt"
-        );
-
-        try (PrintWriter sf = new PrintWriter(
-                new FileWriter(statsFile))) {
-
-            sf.println("KERNEL ANALYSIS SUMMARY");
-            sf.println("=======================");
-            sf.println("Query: " + query);
-            sf.println("Program: " + currentProgram.getName());
-            sf.println("Image Base: " + imageBaseAddress);
-            sf.println("Direct function matches: " + matchedFuncs.size());
-            sf.println("Matching structures: " + matchedStructs.size());
-            sf.println("Matching symbols: " + matchedSymbols.size());
-            sf.println("Expanded functions: " + analysisFuncs.size());
-            sf.println("Call graph depth: " + CALL_GRAPH_DEPTH);
-            sf.println("Function cap: " + MAX_ANALYSIS_FUNCTIONS);
-            sf.println("C exports successful: " + exportedC);
-            sf.println("Assembly exports successful: " + exportedAsm);
-            sf.println("C export failures: " + failedC);
-            sf.println("Assembly export failures: " + failedAsm);
-        }
-
-        println("======================================");
-        println("Analysis finished.");
-        println("Direct matches: " + matchedFuncs.size());
-        println("Expanded functions: " + analysisFuncs.size());
-        println("C exports: " + exportedC);
-        println("Assembly exports: " + exportedAsm);
-        println("C failures: " + failedC);
-        println("Assembly failures: " + failedAsm);
-        println("Reports: " + OUT_DIR);
-        println("======================================");
     }
 
-    private List<Function> findFunctions(
-        String query,
-        FunctionManager fm,
-        Memory memory
-    ) throws Exception {
-
-        List<Function> result = new ArrayList<>();
-
-        if (isAddressQuery(query)) {
-            Address addr = parseAddress(query);
-
-            if (addr == null || !memory.contains(addr)) {
-                println("Address is invalid or outside loaded memory.");
-                return result;
-            }
-
-            Function f = fm.getFunctionAt(addr);
-
-            if (f == null) {
-                f = fm.getFunctionContaining(addr);
-            }
-
-            if (f == null) {
-                println("No function defined at address: " + addr);
-                println("Create/analyze the function in Ghidra first if needed.");
-            } else {
-                result.add(f);
-            }
-
-            return result;
+    private int parseInt(
+        String[] args,
+        int index,
+        int defaultValue,
+        int min,
+        int max
+    ) {
+        if (args.length <= index) {
+            return defaultValue;
         }
 
-        String qLower = query.toLowerCase();
-
-        for (Function f : fm.getFunctions(true)) {
-            monitor.checkCancelled();
-
-            if (f.getName().toLowerCase().contains(qLower)) {
-                result.add(f);
-            }
+        try {
+            int value = Integer.parseInt(args[index]);
+            return Math.max(min, Math.min(max, value));
+        } catch (NumberFormatException e) {
+            println("[WARN] Invalid integer argument " + index
+                + "; using " + defaultValue);
+            return defaultValue;
         }
-
-        return result;
     }
 
-    private List<Structure> findStructures(
-        DataTypeManager dtm,
-        String query
-    ) throws Exception {
+    private void openReports() throws IOException {
 
-        List<Structure> result = new ArrayList<>();
-        Iterator<DataType> iter = dtm.getAllDataTypes();
-        String qLower = query.toLowerCase();
+        symbolsOut = writer("symbols.csv");
+        refsOut = writer("references.csv");
+        graphOut = writer("callgraph.csv");
+        functionsOut = writer("functions.txt");
+        decompileOut = writer("decompiled.c");
+        errorsOut = writer("errors.log");
+        memoryOut = writer("memory_map.txt");
 
-        while (iter.hasNext()) {
-            monitor.checkCancelled();
+        symbolsOut.println(
+            "name,address,symbol_type,matched_query");
 
-            DataType dt = iter.next();
+        refsOut.println(
+            "symbol_name,symbol_address,reference_type,"
+            + "from_address,from_function");
 
-            if (dt instanceof Structure &&
-                dt.getName().toLowerCase().contains(qLower)) {
-                result.add((Structure) dt);
-            }
-        }
+        graphOut.println(
+            "caller_name,caller_address,callee_name,callee_address,"
+            + "edge_type");
 
-        result.sort(Comparator.comparing(Structure::getName));
-        return result;
+        functionsOut.println(
+            "KERNEL FUNCTION DISASSEMBLY");
+
+        decompileOut.println(
+            "/* Ghidra kernel decompilation report */");
     }
 
-    private List<Symbol> findSymbols(String query) throws Exception {
+    private PrintWriter writer(String name) throws IOException {
+        return new PrintWriter(
+            new BufferedWriter(
+                new FileWriter(new File(outputDir, name))));
+    }
 
-        List<Symbol> result = new ArrayList<>();
-        SymbolIterator iter =
+    private void closeReports() {
+        if (symbolsOut != null) symbolsOut.close();
+        if (refsOut != null) refsOut.close();
+        if (graphOut != null) graphOut.close();
+        if (functionsOut != null) functionsOut.close();
+        if (decompileOut != null) decompileOut.close();
+        if (errorsOut != null) errorsOut.close();
+        if (memoryOut != null) memoryOut.close();
+    }
+
+    private String csv(String value) {
+        if (value == null) return "\"\"";
+        return "\"" + value.replace("\"", "\"\"") + "\"";
+    }
+
+    private String functionKey(Function f) {
+        return f.getEntryPoint().toString();
+    }
+
+    private void reportProgramMemory() {
+
+        memoryOut.println("Program: " + currentProgram.getName());
+        memoryOut.println("Language: "
+            + currentProgram.getLanguageID());
+        memoryOut.println("Compiler: "
+            + currentProgram.getCompilerSpec().getCompilerSpecID());
+        memoryOut.println("Image base: "
+            + currentProgram.getImageBase());
+        memoryOut.println();
+
+        for (MemoryBlock block : currentProgram.getMemory().getBlocks()) {
+            memoryOut.println(
+                block.getName()
+                + " start=" + block.getStart()
+                + " end=" + block.getEnd()
+                + " size=" + block.getSize()
+                + " initialized=" + block.isInitialized()
+                + " read=" + block.isRead()
+                + " write=" + block.isWrite()
+                + " execute=" + block.isExecute());
+        }
+    }
+
+    private void findMatchingSymbols() {
+
+        println("[1/5] Searching symbols...");
+
+        SymbolIterator iterator =
             currentProgram.getSymbolTable().getAllSymbols(true);
 
-        String qLower = query.toLowerCase();
+        while (iterator.hasNext() && !monitor.isCancelled()) {
 
-        while (iter.hasNext()) {
-            monitor.checkCancelled();
+            Symbol symbol = iterator.next();
+            String name = symbol.getName();
 
-            Symbol sym = iter.next();
-
-            if (sym.getName().toLowerCase().contains(qLower)) {
-                result.add(sym);
+            if (name == null
+                || !name.toLowerCase().contains(query.toLowerCase())) {
+                continue;
             }
+
+            Address address = symbol.getAddress();
+            String addressText = address.toString();
+
+            matchedSymbolAddresses.add(addressText);
+
+            symbolsOut.println(
+                csv(name) + ","
+                + csv(addressText) + ","
+                + csv(symbol.getSymbolType().toString()) + ","
+                + csv(query));
+
+            println("[SYMBOL] " + name + " @ " + addressText);
+
+            reportReferencesToSymbol(symbol);
         }
-
-        result.sort(
-            Comparator.comparing((Symbol s) -> s.getAddress())
-                .thenComparing(Symbol::getName)
-        );
-
-        return result;
     }
 
-    private List<Function> expandCallGraph(
-        List<Function> seeds,
-        FunctionManager fm,
-        int maxDepth
-    ) throws Exception {
+    private void reportReferencesToSymbol(Symbol symbol) {
 
-        LinkedHashSet<Function> visited = new LinkedHashSet<>();
-        List<Function> frontier = new ArrayList<>();
+        Address target = symbol.getAddress();
 
-        for (Function f : seeds) {
-            if (visited.add(f)) {
-                frontier.add(f);
-            }
-        }
+        ReferenceIterator references =
+            currentProgram.getReferenceManager().getReferencesTo(target);
 
-        for (int depth = 0; depth < maxDepth; depth++) {
-            List<Function> next = new ArrayList<>();
+        while (references.hasNext() && !monitor.isCancelled()) {
 
-            for (Function f : frontier) {
-                monitor.checkCancelled();
+            Reference reference = references.next();
+            Address from = reference.getFromAddress();
 
-                // Outgoing calls: functions called by this function.
-                try {
-                    Set<Function> callees =
-                        f.getCalledFunctions(monitor);
+            Function owner =
+                currentProgram.getFunctionManager()
+                    .getFunctionContaining(from);
 
-                    for (Function callee : callees) {
-                        if (visited.size() >= MAX_ANALYSIS_FUNCTIONS) {
-                            break;
-                        }
+            String ownerName =
+                owner == null ? "<no-function>" : owner.getName();
 
-                        if (visited.add(callee)) {
-                            next.add(callee);
-                        }
-                    }
-                } catch (Exception e) {
-                    println("Callee scan failed for " + f.getName() +
-                        ": " + e.getMessage());
-                }
+            refsOut.println(
+                csv(symbol.getName()) + ","
+                + csv(target.toString()) + ","
+                + csv(reference.getReferenceType().toString()) + ","
+                + csv(from.toString()) + ","
+                + csv(ownerName));
 
-                // Incoming calls: functions calling this function.
-                for (Reference ref :
-                        getReferencesTo(f.getEntryPoint())) {
-
-                    monitor.checkCancelled();
-
-                    if (!ref.getReferenceType().isCall()) {
-                        continue;
-                    }
-
-                    Function caller = fm.getFunctionContaining(
-                        ref.getFromAddress()
-                    );
-
-                    if (caller != null &&
-                        visited.size() < MAX_ANALYSIS_FUNCTIONS &&
-                        visited.add(caller)) {
-                        next.add(caller);
-                    }
-                }
-
-                if (visited.size() >= MAX_ANALYSIS_FUNCTIONS) {
-                    break;
-                }
-            }
-
-            frontier = next;
-
-            if (frontier.isEmpty() ||
-                visited.size() >= MAX_ANALYSIS_FUNCTIONS) {
-                break;
-            }
-        }
-
-        List<Function> result = new ArrayList<>(visited);
-        result.sort(
-            Comparator.comparing((Function f) -> f.getEntryPoint())
-        );
-        return result;
-    }
-
-    private void writeMainReport(
-        File file,
-        String query,
-        Address imageBaseAddress,
-        long imageBase,
-        List<Function> matchedFuncs,
-        List<Function> analysisFuncs,
-        List<Structure> matchedStructs,
-        List<Symbol> matchedSymbols,
-        FunctionManager fm
-    ) throws Exception {
-
-        try (PrintWriter out = new PrintWriter(new FileWriter(file))) {
-
-            out.println("KERNEL ANALYSIS REPORT");
-            out.println("======================");
-            out.println("Query: " + query);
-            out.println("Program: " + currentProgram.getName());
-            out.println("Image Base: " + imageBaseAddress);
-            out.println("Direct function matches: " + matchedFuncs.size());
-            out.println("Expanded functions: " + analysisFuncs.size());
-            out.println("Matched structures: " + matchedStructs.size());
-            out.println("Matched symbols: " + matchedSymbols.size());
-            out.println();
-
-            out.println("========================================");
-            out.println("MATCHED STRUCTURES AND FIELD OFFSETS");
-            out.println("========================================");
-
-            if (matchedStructs.isEmpty()) {
-                out.println("No matching structures found.");
-                out.println(
-                    "Type/debug information may be absent, or the type " +
-                    "may not be loaded into Ghidra."
-                );
-            }
-
-            for (Structure s : matchedStructs) {
-                out.printf(
-                    "%nStructure: %s | Size: %d bytes (0x%x)%n",
-                    s.getName(), s.getLength(), s.getLength()
-                );
-
-                for (DataTypeComponent comp : s.getComponents()) {
-                    String fieldName = comp.getFieldName() == null
-                        ? "unnamed"
-                        : comp.getFieldName();
-
-                    out.printf(
-                        "  +0x%x | Size: %d | Field: %s | Type: %s%n",
-                        comp.getOffset(),
-                        comp.getLength(),
-                        fieldName,
-                        comp.getDataType().getName()
-                    );
-                }
-            }
-
-            out.println();
-            out.println("========================================");
-            out.println("DIRECT FUNCTION MATCHES");
-            out.println("========================================");
-
-            for (Function f : matchedFuncs) {
-                printFunctionLine(out, f, imageBase);
-            }
-
-            out.println();
-            out.println("========================================");
-            out.println("EXPANDED CALL-GRAPH FUNCTIONS");
-            out.println("========================================");
-
-            for (Function f : analysisFuncs) {
-                printFunctionLine(out, f, imageBase);
-            }
-
-            out.println();
-            out.println("========================================");
-            out.println("MATCHED SYMBOLS");
-            out.println("========================================");
-
-            for (Symbol sym : matchedSymbols) {
-                out.printf(
-                    "%s | Address: %s | Offset: 0x%x | Type: %s%n",
-                    sym.getName(),
-                    sym.getAddress(),
-                    sym.getAddress().getOffset() - imageBase,
-                    sym.getSymbolType()
-                );
-            }
-
-            out.println();
-            out.println("========================================");
-            out.println("CALLERS AND CALLEES");
-            out.println("========================================");
-
-            for (Function f : analysisFuncs) {
-                monitor.checkCancelled();
-
-                out.printf(
-                    "%n>>> %s | Entry: %s | Offset: 0x%x%n",
-                    f.getName(),
-                    f.getEntryPoint(),
-                    f.getEntryPoint().getOffset() - imageBase
-                );
-
-                out.println("  [Callers]");
-
-                for (Reference ref :
-                        getReferencesTo(f.getEntryPoint())) {
-
-                    if (!ref.getReferenceType().isCall()) {
-                        continue;
-                    }
-
-                    Function caller = fm.getFunctionContaining(
-                        ref.getFromAddress()
-                    );
-
-                    if (caller != null) {
-                        out.printf(
-                            "    <- %s | Entry: %s | Call site: %s%n",
-                            caller.getName(),
-                            caller.getEntryPoint(),
-                            ref.getFromAddress()
-                        );
-                    }
-                }
-
-                out.println("  [Callees]");
-
-                try {
-                    Set<Function> callees =
-                        f.getCalledFunctions(monitor);
-
-                    for (Function callee : callees) {
-                        out.printf(
-                            "    -> %s | Entry: %s | Offset: 0x%x%n",
-                            callee.getName(),
-                            callee.getEntryPoint(),
-                            callee.getEntryPoint().getOffset() - imageBase
-                        );
-                    }
-                } catch (Exception e) {
-                    out.println("    Enumeration failed: " + e.getMessage());
-                }
+            if (owner != null) {
+                addFunction(owner, true);
             }
         }
     }
 
-    private void printFunctionLine(
-        PrintWriter out,
-        Function f,
-        long imageBase
-    ) {
-        out.printf(
-            "%s | Address: %s | Image Offset: 0x%x | Body Addresses: %d%n",
-            f.getName(),
-            f.getEntryPoint(),
-            f.getEntryPoint().getOffset() - imageBase,
-            f.getBody().getNumAddresses()
-        );
+    private void findMatchingFunctions() {
+
+        println("[2/5] Searching function names...");
+
+        FunctionIterator iterator =
+            currentProgram.getFunctionManager().getFunctions(true);
+
+        while (iterator.hasNext() && !monitor.isCancelled()) {
+
+            Function function = iterator.next();
+            String name = function.getName();
+
+            if (name != null
+                && name.toLowerCase().contains(query.toLowerCase())) {
+                addFunction(function, true);
+
+                println("[FUNCTION] " + name
+                    + " @ " + function.getEntryPoint());
+            }
+        }
+
+        println("[INFO] Initial target functions: "
+            + seedFunctions.size());
     }
 
-    private void writeSymbolReferenceReport(
-        File file,
-        List<Symbol> symbols,
-        FunctionManager fm,
-        long imageBase
-    ) throws Exception {
+    private void addFunction(Function function, boolean seed) {
 
-        try (PrintWriter out = new PrintWriter(new FileWriter(file))) {
+        if (function == null) return;
 
-            out.println("SYMBOL REFERENCE REPORT");
-            out.println("=======================");
+        String key = functionKey(function);
 
-            for (Symbol sym : symbols) {
-                monitor.checkCancelled();
+        selectedFunctions.putIfAbsent(key, function);
 
-                Address target = sym.getAddress();
+        if (seed) {
+            seedFunctions.add(key);
+        }
+    }
 
-                out.printf(
-                    "%nSymbol: %s | Address: %s | Offset: 0x%x | Type: %s%n",
-                    sym.getName(),
-                    target,
-                    target.getOffset() - imageBase,
-                    sym.getSymbolType()
-                );
+    private void expandCallGraph() throws CancelledException {
 
-                Reference[] refs = getReferencesTo(target);
+        println("[3/5] Expanding call graph...");
 
-                if (refs.length == 0) {
-                    out.println("  No references found by Ghidra.");
+        Deque<FunctionDepth> queue = new ArrayDeque<>();
+        Set<String> expanded = new LinkedHashSet<>();
+
+        for (String key : seedFunctions) {
+            Function function = selectedFunctions.get(key);
+            if (function != null) {
+                queue.addLast(new FunctionDepth(function, 0));
+            }
+        }
+
+        while (!queue.isEmpty() && !monitor.isCancelled()) {
+
+            FunctionDepth item = queue.removeFirst();
+            Function function = item.function;
+            int depth = item.depth;
+            String key = functionKey(function);
+
+            if (!expanded.add(key)) {
+                continue;
+            }
+
+            if (depth >= callDepth) {
+                continue;
+            }
+
+            // Functions called by this function.
+            try {
+                Set<Function> callees =
+                    function.getCalledFunctions(monitor);
+
+                for (Function callee : callees) {
+                    if (callee == null) continue;
+
+                    addFunction(callee, false);
+                    queue.addLast(
+                        new FunctionDepth(callee, depth + 1));
+                }
+
+            } catch (CancelledException e) {
+                throw e;
+            } catch (Exception e) {
+                logError("CALLS " + function.getName(), e);
+            }
+
+            // Functions that call this function.
+            ReferenceIterator refs =
+                currentProgram.getReferenceManager()
+                    .getReferencesTo(function.getEntryPoint());
+
+            while (refs.hasNext() && !monitor.isCancelled()) {
+
+                Reference ref = refs.next();
+
+                if (!ref.getReferenceType().isCall()) {
                     continue;
                 }
 
-                int count = 0;
+                Function caller =
+                    currentProgram.getFunctionManager()
+                        .getFunctionContaining(ref.getFromAddress());
 
-                for (Reference ref : refs) {
-                    monitor.checkCancelled();
-
-                    if (count >= MAX_REFS_PER_SYMBOL) {
-                        out.println("  Reference output truncated at " +
-                            MAX_REFS_PER_SYMBOL);
-                        break;
-                    }
-
-                    Address from = ref.getFromAddress();
-                    Function owner = fm.getFunctionContaining(from);
-
-                    out.printf(
-                        "  <- From: %s | Type: %s",
-                        from,
-                        ref.getReferenceType()
-                    );
-
-                    if (owner != null) {
-                        out.printf(
-                            " | Function: %s @ %s",
-                            owner.getName(),
-                            owner.getEntryPoint()
-                        );
-                    }
-
-                    out.println();
-                    count++;
+                if (caller == null) {
+                    continue;
                 }
+
+                addFunction(caller, false);
+                queue.addLast(
+                    new FunctionDepth(caller, depth + 1));
             }
         }
+
+        println("[INFO] Functions selected: "
+            + selectedFunctions.size());
     }
 
-    private void writeCallGraphReport(
-        File file,
-        List<Function> funcs,
-        FunctionManager fm,
-        long imageBase
-    ) throws Exception {
+    private void writeCallGraphEdges() {
 
-        try (PrintWriter out = new PrintWriter(new FileWriter(file))) {
+        println("[4/5] Writing call graph...");
 
-            out.println("CALL GRAPH REPORT");
-            out.println("=================");
+        for (Function function : selectedFunctions.values()) {
 
-            for (Function f : funcs) {
-                monitor.checkCancelled();
+            if (monitor.isCancelled()) break;
 
-                out.printf(
-                    "%nFUNCTION %s | %s | Offset: 0x%x%n",
-                    f.getName(),
-                    f.getEntryPoint(),
-                    f.getEntryPoint().getOffset() - imageBase
-                );
+            try {
+                Set<Function> callees =
+                    function.getCalledFunctions(monitor);
 
-                out.println("CALLS:");
+                for (Function callee : callees) {
 
-                try {
-                    for (Function callee :
-                            f.getCalledFunctions(monitor)) {
-                        out.printf(
-                            "  -> %s | %s%n",
-                            callee.getName(),
-                            callee.getEntryPoint()
-                        );
-                    }
-                } catch (Exception e) {
-                    out.println("  Error: " + e.getMessage());
-                }
+                    if (callee == null) continue;
 
-                out.println("CALLED BY:");
-
-                for (Reference ref :
-                        getReferencesTo(f.getEntryPoint())) {
-
-                    if (!ref.getReferenceType().isCall()) {
+                    if (!selectedFunctions.containsKey(
+                        functionKey(callee))) {
                         continue;
                     }
 
-                    Function caller = fm.getFunctionContaining(
-                        ref.getFromAddress()
-                    );
+                    writeEdge(function, callee, "CALL");
+                }
 
-                    if (caller != null) {
-                        out.printf(
-                            "  <- %s | %s | Site: %s%n",
-                            caller.getName(),
-                            caller.getEntryPoint(),
-                            ref.getFromAddress()
-                        );
-                    }
+            } catch (Exception e) {
+                logError("GRAPH " + function.getName(), e);
+            }
+
+            ReferenceIterator refs =
+                currentProgram.getReferenceManager()
+                    .getReferencesTo(function.getEntryPoint());
+
+            while (refs.hasNext() && !monitor.isCancelled()) {
+
+                Reference ref = refs.next();
+
+                if (!ref.getReferenceType().isCall()) {
+                    continue;
+                }
+
+                Function caller =
+                    currentProgram.getFunctionManager()
+                        .getFunctionContaining(ref.getFromAddress());
+
+                if (caller != null
+                    && selectedFunctions.containsKey(
+                        functionKey(caller))) {
+                    writeEdge(caller, function, "CALL_REFERENCE");
                 }
             }
         }
     }
 
-    private boolean isAddressQuery(String query) {
-        String q = query.trim();
+    private void writeEdge(
+        Function caller,
+        Function callee,
+        String type
+    ) {
+        String key = functionKey(caller) + "->"
+            + functionKey(callee) + ":" + type;
 
-        if (q.startsWith("0x") || q.startsWith("0X")) {
-            q = q.substring(2);
-        }
+        if (!visitedEdges.add(key)) return;
 
-        return q.matches("[0-9a-fA-F]{8,16}");
+        graphOut.println(
+            csv(caller.getName()) + ","
+            + csv(caller.getEntryPoint().toString()) + ","
+            + csv(callee.getName()) + ","
+            + csv(callee.getEntryPoint().toString()) + ","
+            + csv(type));
     }
 
-    private Address parseAddress(String query) {
-        String q = query.trim();
+    private void writeFunctionDisassembly() {
 
-        if (q.startsWith("0x") || q.startsWith("0X")) {
-            q = q.substring(2);
+        println("[5/5] Writing disassembly...");
+
+        Listing listing = currentProgram.getListing();
+
+        List<Function> functions =
+            new ArrayList<>(selectedFunctions.values());
+
+        Collections.sort(functions, new Comparator<Function>() {
+            @Override
+            public int compare(Function a, Function b) {
+                return a.getEntryPoint().compareTo(b.getEntryPoint());
+            }
+        });
+
+        for (Function function : functions) {
+
+            if (monitor.isCancelled()) break;
+
+            functionsOut.println();
+            functionsOut.println("================================================");
+            functionsOut.println(
+                function.getName() + " @ " + function.getEntryPoint());
+            functionsOut.println("Body: " + function.getBody());
+            functionsOut.println("================================================");
+
+            InstructionIterator instructions =
+                listing.getInstructions(function.getBody(), true);
+
+            while (instructions.hasNext() && !monitor.isCancelled()) {
+
+                Instruction instruction = instructions.next();
+
+                functionsOut.println(
+                    instruction.getAddress() + "  "
+                    + instruction.toString());
+            }
         }
-
-        return currentProgram.getAddressFactory()
-            .getDefaultAddressSpace()
-            .getAddress(q, 16);
     }
 
-    private void writeMemoryReport(
-        Memory memory,
-        Address imageBaseAddress,
-        File outDir
-    ) throws Exception {
+    private void decompileSelectedFunctions() {
 
-        File file = new File(outDir, "memory_map.txt");
+        println("[DECOMPILE] Starting selective decompilation...");
 
-        try (PrintWriter out = new PrintWriter(new FileWriter(file))) {
+        DecompInterface decompiler = new DecompInterface();
 
-            out.println("PROGRAM MEMORY MAP");
-            out.println("==================");
-            out.println("Image Base: " + imageBaseAddress);
-            out.println();
+        try {
+            decompiler.openProgram(currentProgram);
 
-            for (MemoryBlock block : memory.getBlocks()) {
-                out.printf(
-                    "Name: %s%nStart: %s%nEnd: %s%n" +
-                    "Size: 0x%x (%d bytes)%n" +
-                    "Initialized: %s%nRead: %s%n" +
-                    "Write: %s%nExecute: %s%n%n",
-                    block.getName(),
-                    block.getStart(),
-                    block.getEnd(),
-                    block.getSize(),
-                    block.getSize(),
-                    block.isInitialized(),
-                    block.isRead(),
-                    block.isWrite(),
-                    block.isExecute()
-                );
+            List<Function> targets =
+                new ArrayList<>(selectedFunctions.values());
+
+            // Search-matched functions and functions directly referenced
+            // by matched symbols are inserted as seeds first.
+            Collections.sort(targets, new Comparator<Function>() {
+                @Override
+                public int compare(Function a, Function b) {
+                    boolean aSeed =
+                        seedFunctions.contains(functionKey(a));
+                    boolean bSeed =
+                        seedFunctions.contains(functionKey(b));
+
+                    if (aSeed != bSeed) {
+                        return aSeed ? -1 : 1;
+                    }
+
+                    return a.getEntryPoint().compareTo(b.getEntryPoint());
+                }
+            });
+
+            int count = 0;
+
+            for (Function function : targets) {
+
+                if (monitor.isCancelled()) break;
+                if (count >= maxDecompile) break;
+                if (function.isExternal()) continue;
+
+                count++;
+
+                println("[DECOMPILE] " + count + "/"
+                    + maxDecompile + " "
+                    + function.getName() + " @ "
+                    + function.getEntryPoint());
+
+                decompileOut.println();
+                decompileOut.println(
+                    "/* " + function.getName()
+                    + " @ " + function.getEntryPoint() + " */");
+
+                try {
+                    DecompileResults result =
+                        decompiler.decompileFunction(
+                            function, 60, monitor);
+
+                    if (result == null) {
+                        errorsOut.println(
+                            "[FAILED] " + function.getName()
+                            + " @ " + function.getEntryPoint()
+                            + " : null DecompileResults");
+                        continue;
+                    }
+
+                    if (!result.decompileCompleted()) {
+                        errorsOut.println(
+                            "[FAILED] " + function.getName()
+                            + " @ " + function.getEntryPoint()
+                            + " : " + result.getErrorMessage());
+                        continue;
+                    }
+
+                    if (result.getDecompiledFunction() == null) {
+                        errorsOut.println(
+                            "[FAILED] " + function.getName()
+                            + " : no decompiled function");
+                        continue;
+                    }
+
+                    String cCode =
+                        result.getDecompiledFunction().getC();
+
+                    decompileOut.println(
+                        cCode == null
+                            ? "/* No C output */"
+                            : cCode);
+
+                } catch (Exception e) {
+                    logError(
+                        "DECOMPILE " + function.getName()
+                        + " @ " + function.getEntryPoint(), e);
+                }
             }
 
-            Address suspect = parseAddress("0xffffffc025e88c24");
+            println("[DECOMPILE] Finished. Functions attempted: "
+                + count);
 
-            out.println("PREVIOUS DECOMPILER WARNING ADDRESS");
-            out.println("===================================");
-            out.println("Address: " + suspect);
-            out.println(
-                "Inside loaded memory: " + memory.contains(suspect)
-            );
+        } finally {
+            decompiler.dispose();
+        }
+    }
 
-            MemoryBlock block = memory.getBlock(suspect);
+    private void logError(String context, Exception e) {
 
-            out.println(
-                "Containing block: " +
-                (block == null ? "NONE" : block.getName())
-            );
+        String message = e.getMessage();
+
+        errorsOut.println(
+            "[" + context + "] "
+            + e.getClass().getName()
+            + ": " + (message == null ? "<no message>" : message));
+
+        println("[WARN] " + context + " : "
+            + (message == null ? e.getClass().getSimpleName() : message));
+    }
+
+    private static class FunctionDepth {
+
+        final Function function;
+        final int depth;
+
+        FunctionDepth(Function function, int depth) {
+            this.function = function;
+            this.depth = depth;
         }
     }
 }
