@@ -5,13 +5,13 @@ on:
   workflow_dispatch:
     inputs:
       search_query:
-        description: "Search term, function name, or hexadecimal address"
+        description: "Function, symbol, structure, or hexadecimal address"
         required: true
         default: "cred"
         type: string
 
       processor:
-        description: "Ghidra processor"
+        description: "Processor architecture"
         required: true
         type: choice
         default: "AARCH64:LE:64:v8A"
@@ -27,14 +27,14 @@ on:
         type: string
 
       java_heap:
-        description: "Maximum Java heap"
+        description: "Maximum Ghidra heap"
         required: true
-        default: "8G"
         type: choice
+        default: "4G"
         options:
+          - "2G"
           - "4G"
-          - "8G"
-          - "12G"
+          - "6G"
 
 permissions:
   contents: read
@@ -49,15 +49,15 @@ jobs:
     timeout-minutes: 120
 
     env:
-      GHIDRA_HOME: ${{ github.workspace }}/ghidra
-      GHIDRA_PROJECT_DIR: ${{ github.workspace }}/ghidra_project
-      GHIDRA_OUTPUT_DIR: ${{ github.workspace }}/ghidra_out
+      GHIDRA_HOME: ${{ runner.temp }}/ghidra
+      GHIDRA_PROJECT_DIR: ${{ runner.temp }}/ghidra_project
+      GHIDRA_OUTPUT_DIR: /tmp/ghidra_out
 
     steps:
       - name: 1. Checkout repository
         uses: actions/checkout@v4
 
-      - name: 2. Install dependencies
+      - name: 2. Install system dependencies
         shell: bash
         run: |
           set -euo pipefail
@@ -65,127 +65,130 @@ jobs:
           sudo apt-get install -y \
             wget unzip xz-utils gh file
 
-          java -version
-          gh --version
-          xz --version
-
-      - name: 3. Set up Java 21
+      - name: 3. Set up Java 25
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
-          cache: ""
+          java-version: "25"
 
-      - name: 4. Cache Ghidra
-        id: ghidra-cache
-        uses: actions/cache@v4
-        with:
-          path: ghidra
-          key: ghidra-public-ubuntu-java21-v1
+      - name: 4. Verify Java and GitHub CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          gh --version
+          echo "JAVA_HOME=$JAVA_HOME"
 
-      - name: 5. Download and install Ghidra
-        if: steps.ghidra-cache.outputs.cache-hit != 'true'
+      - name: 5. Download official Ghidra release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          mkdir -p /tmp/ghidra_download "$GHIDRA_HOME"
+          DOWNLOAD_DIR="${{ runner.temp }}/ghidra_download"
+          EXTRACT_DIR="${{ runner.temp }}/ghidra_extract"
+
+          mkdir -p "$DOWNLOAD_DIR" "$EXTRACT_DIR" "$GHIDRA_HOME"
 
           gh release download \
             --repo NationalSecurityAgency/ghidra \
             --pattern 'ghidra_*_PUBLIC_*.zip' \
-            --dir /tmp/ghidra_download
+            --dir "$DOWNLOAD_DIR"
 
           mapfile -t archives < <(
-            find /tmp/ghidra_download \
-              -maxdepth 1 -type f \
+            find "$DOWNLOAD_DIR" \
+              -maxdepth 1 \
+              -type f \
               -name 'ghidra_*_PUBLIC_*.zip'
           )
 
           if [ "${#archives[@]}" -ne 1 ]; then
-            echo "::error::Expected one Ghidra release archive."
-            printf '%s\n' "${archives[@]}"
+            echo "::error::Expected one official Ghidra release ZIP."
+            find "$DOWNLOAD_DIR" -maxdepth 2 -type f -print
             exit 1
           fi
 
-          unzip -q "${archives[0]}" -d /tmp/ghidra_download
+          echo "Selected archive: ${archives[0]}"
 
-          mapfile -t dirs < <(
-            find /tmp/ghidra_download \
-              -mindepth 1 -maxdepth 1 \
-              -type d -name 'ghidra_*_PUBLIC_*'
+          unzip -q "${archives[0]}" -d "$EXTRACT_DIR"
+
+          mapfile -t launchers < <(
+            find "$EXTRACT_DIR" \
+              -type f \
+              -path '*/support/analyzeHeadless'
           )
 
-          if [ "${#dirs[@]}" -ne 1 ]; then
-            echo "::error::Cannot identify Ghidra installation directory."
+          if [ "${#launchers[@]}" -ne 1 ]; then
+            echo "::error::Could not identify Ghidra installation."
+            find "$EXTRACT_DIR" -maxdepth 5 -type f -print
             exit 1
           fi
 
-          cp -a "${dirs[0]}/." "$GHIDRA_HOME/"
+          GHIDRA_ROOT="${launchers[0]%/support/analyzeHeadless}"
 
-          test -x "$GHIDRA_HOME/support/analyzeHeadless"
+          echo "Detected Ghidra directory: $GHIDRA_ROOT"
+
+          cp -a "$GHIDRA_ROOT/." "$GHIDRA_HOME/"
+
+          test -f "$GHIDRA_HOME/support/analyzeHeadless"
+          test -f "$GHIDRA_HOME/Ghidra/application.properties"
+
+          chmod +x "$GHIDRA_HOME/support/analyzeHeadless"
 
           echo "Ghidra installation verified."
-          "$GHIDRA_HOME/support/analyzeHeadless" -help \
-            > /tmp/analyzeHeadless-help.txt 2>&1 || true
 
-          head -n 25 /tmp/analyzeHeadless-help.txt
-
-      - name: 6. Verify Ghidra and scripts
+      - name: 6. Verify analysis script
         shell: bash
         run: |
           set -euo pipefail
 
-          test -x "$GHIDRA_HOME/support/analyzeHeadless"
+          SCRIPT="$GITHUB_WORKSPACE/scripts/AnalyzeKernel.java"
+
+          if [ ! -f "$SCRIPT" ]; then
+            echo "::error::Missing scripts/AnalyzeKernel.java"
+            find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -print
+            exit 1
+          fi
+
+          echo "Script found: $SCRIPT"
 
           mkdir -p "$GHIDRA_PROJECT_DIR" "$GHIDRA_OUTPUT_DIR"
 
-          echo "=== Ghidra ==="
-          ls -la "$GHIDRA_HOME/support/"
+          echo "=== Ghidra launcher ==="
+          ls -l "$GHIDRA_HOME/support/analyzeHeadless"
 
-          echo "=== Scripts directory ==="
-          if [ ! -d "$GITHUB_WORKSPACE/scripts" ]; then
-            echo "::error::scripts directory not found."
-            exit 1
-          fi
-
-          find "$GITHUB_WORKSPACE/scripts" \
-            -maxdepth 2 -type f -print
-
-          if [ ! -f "$GITHUB_WORKSPACE/scripts/AnalyzeKernel.java" ]; then
-            echo "::error::AnalyzeKernel.java not found."
-            exit 1
-          fi
-
-      - name: 7. Decompress kernel ELF
+      - name: 7. Prepare vmlinux.elf
         shell: bash
         run: |
           set -euo pipefail
 
-          if [ -f "$GITHUB_WORKSPACE/vmlinux.elf" ]; then
+          ELF="$GITHUB_WORKSPACE/vmlinux.elf"
+          XZ="$GITHUB_WORKSPACE/vmlinux.elf.xz"
+
+          if [ -f "$ELF" ]; then
             echo "Using existing vmlinux.elf"
 
-          elif [ -f "$GITHUB_WORKSPACE/vmlinux.elf.xz" ]; then
-            xz -dk "$GITHUB_WORKSPACE/vmlinux.elf.xz"
+          elif [ -f "$XZ" ]; then
+            xz -dk "$XZ"
 
           else
-            echo "::error::Neither vmlinux.elf nor vmlinux.elf.xz exists."
+            echo "::error::vmlinux.elf and vmlinux.elf.xz were not found."
+            echo "Place the kernel ELF in the repository root."
             exit 1
           fi
 
           echo "=== File information ==="
-          file "$GITHUB_WORKSPACE/vmlinux.elf"
-          ls -lh "$GITHUB_WORKSPACE/vmlinux.elf"
+          file "$ELF"
+          ls -lh "$ELF"
 
           echo "=== ELF header ==="
-          readelf -h "$GITHUB_WORKSPACE/vmlinux.elf"
+          readelf -h "$ELF"
 
           echo "=== ELF segments ==="
-          readelf -lW "$GITHUB_WORKSPACE/vmlinux.elf"
+          readelf -lW "$ELF"
 
-      - name: 8. Validate analysis inputs
+      - name: 8. Validate inputs
         shell: bash
         env:
           SEARCH_QUERY: ${{ inputs.search_query }}
@@ -194,13 +197,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ ! "$ANALYSIS_TIMEOUT" =~ ^[0-9]+$ ]]; then
-            echo "::error::Timeout must be an integer."
+          if [ -z "$SEARCH_QUERY" ]; then
+            echo "::error::Search query cannot be empty."
             exit 1
           fi
 
-          if [ "$ANALYSIS_TIMEOUT" -lt 1 ]; then
-            echo "::error::Timeout must be greater than zero."
+          if [[ ! "$ANALYSIS_TIMEOUT" =~ ^[0-9]+$ ]] ||
+             [ "$ANALYSIS_TIMEOUT" -lt 1 ]; then
+            echo "::error::Timeout must be a positive integer."
             exit 1
           fi
 
@@ -208,38 +212,34 @@ jobs:
             "AARCH64:LE:64:v8A"|"x86:LE:64:default"|"ARM:LE:32:v8")
               ;;
             *)
-              echo "::error::Unsupported processor selection."
+              echo "::error::Unsupported processor."
               exit 1
               ;;
           esac
 
-          if [ -z "$SEARCH_QUERY" ]; then
-            echo "::error::Search query cannot be empty."
-            exit 1
-          fi
-
-          echo "Search query: $SEARCH_QUERY"
+          echo "Search: $SEARCH_QUERY"
           echo "Processor: $PROCESSOR"
-          echo "Analysis timeout: $ANALYSIS_TIMEOUT seconds"
+          echo "Timeout: $ANALYSIS_TIMEOUT seconds"
 
       - name: 9. Run Ghidra headless analysis
         id: analysis
         shell: bash
         env:
-          _JAVA_OPTIONS: "-Xms1G -Xmx${{ inputs.java_heap }}"
           SEARCH_QUERY: ${{ inputs.search_query }}
           PROCESSOR: ${{ inputs.processor }}
           ANALYSIS_TIMEOUT: ${{ inputs.analysis_timeout }}
+          GHIDRA_HEADLESS_MAXMEM: ${{ inputs.java_heap }}
         run: |
           set -uo pipefail
+
+          mkdir -p "$GHIDRA_PROJECT_DIR" "$GHIDRA_OUTPUT_DIR"
 
           LOG="$GHIDRA_OUTPUT_DIR/ghidra.log"
           SCRIPT_LOG="$GHIDRA_OUTPUT_DIR/script.log"
 
-          mkdir -p "$GHIDRA_PROJECT_DIR" "$GHIDRA_OUTPUT_DIR"
-
           echo "=== Starting Ghidra ==="
           date -u
+          java -version
 
           set +e
 
@@ -252,30 +252,22 @@ jobs:
             -scriptPath "$GITHUB_WORKSPACE/scripts" \
             -scriptlog "$SCRIPT_LOG" \
             -log "$LOG" \
-            -postScript AnalyzeKernel.java "$SEARCH_QUERY"
+            -postScript AnalyzeKernel.java "$SEARCH_QUERY" \
+            2>&1 | tee "$GHIDRA_OUTPUT_DIR/console.log"
 
-          STATUS=$?
+          STATUS=${PIPESTATUS[0]}
 
           set -e
 
-          echo "Ghidra exit code: $STATUS"
           echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
-
-          echo "=== Output files ==="
-          find "$GHIDRA_OUTPUT_DIR" \
-            -maxdepth 2 -type f -printf '%p (%s bytes)\n' || true
-
-          echo "=== Relevant warnings ==="
-          grep -n -C 3 -E \
-            'WARN|ERROR|Exception|Unable to read bytes|Decompiling' \
-            "$LOG" "$SCRIPT_LOG" 2>/dev/null || true
+          echo "Ghidra exit code: $STATUS"
 
           if [ "$STATUS" -ne 0 ]; then
-            echo "::error::Ghidra analysis failed with exit code $STATUS."
+            echo "::error::Ghidra exited with status $STATUS."
             exit "$STATUS"
           fi
 
-      - name: 10. Collect diagnostic information
+      - name: 10. Collect diagnostics
         if: always()
         shell: bash
         run: |
@@ -284,7 +276,7 @@ jobs:
           mkdir -p "$GHIDRA_OUTPUT_DIR"
 
           {
-            echo "UTC time:"
+            echo "UTC timestamp:"
             date -u
 
             echo
@@ -292,23 +284,25 @@ jobs:
             java -version 2>&1
 
             echo
-            echo "Kernel file:"
-            ls -lh "$GITHUB_WORKSPACE/vmlinux.elf" 2>&1
+            echo "Ghidra launcher:"
+            ls -l "$GHIDRA_HOME/support/analyzeHeadless"
 
             echo
-            echo "ELF segments:"
-            readelf -lW "$GITHUB_WORKSPACE/vmlinux.elf" 2>&1
+            echo "ELF:"
+            ls -lh "$GITHUB_WORKSPACE/vmlinux.elf"
 
             echo
-            echo "Ghidra output files:"
+            echo "Output files:"
             find "$GHIDRA_OUTPUT_DIR" \
-              -maxdepth 2 -type f -printf '%p (%s bytes)\n'
+              -maxdepth 2 -type f \
+              -printf '%p (%s bytes)\n'
           } > "$GHIDRA_OUTPUT_DIR/diagnostics.txt" 2>&1
 
           grep -n -C 4 -E \
-            'WARN|ERROR|Exception|Unable to read bytes|Decompiling' \
+            'WARN|ERROR|Exception|Unable to read bytes|Decompiling|DWARF' \
             "$GHIDRA_OUTPUT_DIR/ghidra.log" \
             "$GHIDRA_OUTPUT_DIR/script.log" \
+            "$GHIDRA_OUTPUT_DIR/console.log" \
             > "$GHIDRA_OUTPUT_DIR/warnings.txt" 2>/dev/null || true
 
           exit 0
@@ -318,15 +312,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ghidra-kernel-results
-          path: ghidra_out/
+          path: /tmp/ghidra_out/
           if-no-files-found: warn
           retention-days: 14
 
       - name: 12. Upload Ghidra project
-        if: success()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ghidra-kernel-project
-          path: ghidra_project/
+          path: ${{ runner.temp }}/ghidra_project/
           if-no-files-found: warn
           retention-days: 7
