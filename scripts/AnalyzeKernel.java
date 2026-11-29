@@ -31,25 +31,28 @@ public class AnalyzeKernel extends GhidraScript {
 
     @Override
     public void run() throws Exception {
+
+        // 1. Read the search query.
         String[] args = getScriptArgs();
 
         if (args == null || args.length == 0) {
-            println("Error: No search query provided.");
-            println("Usage: AnalyzeKernel.java <function-name|address|struct-name>");
+            println("Usage: AnalyzeKernel.java <query>");
+            println("Examples: cred | prepare_creds | commit_creds");
+            println("Address: 0xffffffc008d37b00");
             return;
         }
 
-        // Correctly combine script arguments into a search query.
         String query = String.join(" ", args).trim();
 
         if (query.isEmpty()) {
-            println("Error: Search query is empty.");
+            println("Error: Empty search query.");
             return;
         }
 
-        File outputDir = new File(OUT_DIR);
-        if (!outputDir.exists() && !outputDir.mkdirs()) {
-            printerr("Error: Cannot create output directory: " + OUT_DIR);
+        File outDir = new File(OUT_DIR);
+
+        if (!outDir.exists() && !outDir.mkdirs()) {
+            printerr("Cannot create output directory: " + OUT_DIR);
             return;
         }
 
@@ -61,26 +64,28 @@ public class AnalyzeKernel extends GhidraScript {
         Address imageBaseAddress = currentProgram.getImageBase();
         long imageBase = imageBaseAddress.getOffset();
 
-        println("Search query : " + query);
-        println("Program      : " + currentProgram.getName());
-        println("Image base   : " + imageBaseAddress);
-        println("Output dir   : " + OUT_DIR);
+        println("==================================");
+        println("Kernel Analysis");
+        println("Query: " + query);
+        println("Program: " + currentProgram.getName());
+        println("Image Base: " + imageBaseAddress);
+        println("Output: " + OUT_DIR);
+        println("==================================");
 
-        // 1. Report loaded memory blocks and address ranges.
-        writeMemoryReport(memory, imageBaseAddress);
+        // 2. Export loaded memory map.
+        writeMemoryReport(memory, imageBaseAddress, outDir);
 
-        // 2. Find functions by address or partial/full name.
+        // 3. Find matching functions.
         List<Function> matchedFuncs = new ArrayList<>();
 
         if (isAddressQuery(query)) {
             try {
-                Address addr = toAddr(query);
+                Address addr = parseAddress(query);
 
                 if (addr == null) {
-                    println("Warning: Could not parse address: " + query);
+                    println("Invalid address: " + query);
                 } else if (!memory.contains(addr)) {
-                    println("Warning: Address is outside loaded memory: " + addr);
-                    println("No function will be created at this address.");
+                    println("Address is outside loaded memory: " + addr);
                 } else {
                     Function f = fm.getFunctionAt(addr);
 
@@ -89,25 +94,22 @@ public class AnalyzeKernel extends GhidraScript {
                     }
 
                     if (f == null) {
-                        // Only attempt function creation inside loaded memory.
-                        f = createFunction(addr, "sub_" + addr.toString());
+                        f = createFunction(addr, "sub_" + addr);
                     }
 
                     if (f != null) {
                         matchedFuncs.add(f);
-                    } else {
-                        println("Warning: No function found or created at " + addr);
                     }
                 }
             } catch (Exception e) {
-                println("Warning: Address lookup failed: " + e.getMessage());
+                println("Address lookup failed: " + e.getMessage());
             }
-        }
-
-        if (matchedFuncs.isEmpty() && !isAddressQuery(query)) {
+        } else {
             String qLower = query.toLowerCase();
 
             for (Function f : fm.getFunctions(true)) {
+                monitor.checkCancelled();
+
                 if (f.getName().toLowerCase().contains(qLower)) {
                     matchedFuncs.add(f);
                 }
@@ -117,18 +119,22 @@ public class AnalyzeKernel extends GhidraScript {
         matchedFuncs.sort(
             Comparator
                 .comparing(
-                    (Function f) -> !f.getName().equalsIgnoreCase(query)
+                    (Function f) ->
+                        !f.getName().equalsIgnoreCase(query)
                 )
                 .thenComparingInt(f -> f.getName().length())
         );
 
         println("Matched functions: " + matchedFuncs.size());
 
-        // 3. Find matching structures and report their fields.
+        // 4. Find matching structures and data types.
         List<Structure> matchedStructs = new ArrayList<>();
+
         Iterator<DataType> dtIter = dtm.getAllDataTypes();
 
         while (dtIter.hasNext()) {
+            monitor.checkCancelled();
+
             DataType dt = dtIter.next();
 
             if (dt instanceof Structure &&
@@ -137,63 +143,70 @@ public class AnalyzeKernel extends GhidraScript {
             }
         }
 
-        // 4. Write the main report.
-        File reportFile = new File(outputDir, "report.txt");
+        println("Matched structures: " + matchedStructs.size());
 
-        try (PrintWriter rf = new PrintWriter(new FileWriter(reportFile))) {
+        // 5. Write summary, structures, callers and callees.
+        File reportFile = new File(outDir, "report.txt");
+
+        try (PrintWriter rf = new PrintWriter(
+                new FileWriter(reportFile))) {
+
             rf.println("KERNEL ANALYSIS REPORT");
             rf.println("======================");
-            rf.println("Search Query : " + query);
-            rf.println("Program      : " + currentProgram.getName());
-            rf.println("Image Base   : " + imageBaseAddress);
-            rf.println("Matched Funcs: " + matchedFuncs.size());
-            rf.println("Matched Structs: " + matchedStructs.size());
+            rf.println("Query: " + query);
+            rf.println("Program: " + currentProgram.getName());
+            rf.println("Image Base: " + imageBaseAddress);
+            rf.println("Matched Functions: " + matchedFuncs.size());
+            rf.println("Matched Structures: " + matchedStructs.size());
             rf.println();
 
-            rf.println("=========================================");
-            rf.println("STRUCTURES AND SIZES");
-            rf.println("=========================================");
+            rf.println("========================================");
+            rf.println("STRUCTURES AND FIELD OFFSETS");
+            rf.println("========================================");
 
             if (matchedStructs.isEmpty()) {
-                rf.println("No matching structures found in the loaded data types.");
-                rf.println("Debug information may be absent from the binary.");
-            } else {
-                for (Structure s : matchedStructs) {
+                rf.println("No matching structures found.");
+                rf.println(
+                    "Debug/type information may be missing, " +
+                    "or the structure may not be imported."
+                );
+            }
+
+            for (Structure s : matchedStructs) {
+                rf.printf(
+                    "%nStruct: %s | Size: %d bytes (0x%x)%n",
+                    s.getName(),
+                    s.getLength(),
+                    s.getLength()
+                );
+
+                for (DataTypeComponent comp : s.getComponents()) {
+                    String fieldName = comp.getFieldName() != null
+                        ? comp.getFieldName()
+                        : "unnamed";
+
                     rf.printf(
-                        "Struct: %s | Size: %d bytes (0x%x)%n",
-                        s.getName(),
-                        s.getLength(),
-                        s.getLength()
+                        "  +0x%x | Size: %d | %s | Type: %s%n",
+                        comp.getOffset(),
+                        comp.getLength(),
+                        fieldName,
+                        comp.getDataType().getName()
                     );
-
-                    for (DataTypeComponent comp : s.getComponents()) {
-                        String fieldName = comp.getFieldName() != null
-                            ? comp.getFieldName()
-                            : "unnamed";
-
-                        rf.printf(
-                            "  +0x%x | Size: %d | %s (%s)%n",
-                            comp.getOffset(),
-                            comp.getLength(),
-                            fieldName,
-                            comp.getDataType().getName()
-                        );
-                    }
-
-                    rf.println();
                 }
             }
 
             rf.println();
-            rf.println("=========================================");
-            rf.println("MATCHED FUNCTIONS");
-            rf.println("=========================================");
+            rf.println("========================================");
+            rf.println("ALL MATCHED FUNCTIONS");
+            rf.println("========================================");
 
             for (Function f : matchedFuncs) {
-                long offset = f.getEntryPoint().getOffset() - imageBase;
+                long offset =
+                    f.getEntryPoint().getOffset() - imageBase;
 
                 rf.printf(
-                    "%s | Address: %s | Image Offset: 0x%x | Body Addresses: %d%n",
+                    "%s | Address: %s | Image Offset: 0x%x | " +
+                    "Body Addresses: %d%n",
                     f.getName(),
                     f.getEntryPoint(),
                     offset,
@@ -202,18 +215,17 @@ public class AnalyzeKernel extends GhidraScript {
             }
 
             rf.println();
-            rf.println("=========================================");
+            rf.println("========================================");
             rf.println("CALLERS AND CALLEES");
-            rf.println("=========================================");
+            rf.println("========================================");
 
-            int limit = Math.min(15, matchedFuncs.size());
+            for (Function f : matchedFuncs) {
+                monitor.checkCancelled();
 
-            for (int i = 0; i < limit; i++) {
-                Function f = matchedFuncs.get(i);
                 Address entry = f.getEntryPoint();
 
                 rf.printf(
-                    "%n>>> %s | %s | Image Offset: 0x%x%n",
+                    "%n>>> %s | Address: %s | Image Offset: 0x%x%n",
                     f.getName(),
                     entry,
                     entry.getOffset() - imageBase
@@ -226,23 +238,15 @@ public class AnalyzeKernel extends GhidraScript {
                         continue;
                     }
 
-                    Address fromAddr = ref.getFromAddress();
-                    Function caller = fm.getFunctionContaining(fromAddr);
+                    Address from = ref.getFromAddress();
+                    Function caller = fm.getFunctionContaining(from);
 
                     if (caller != null) {
-                        long callerOffset =
-                            caller.getEntryPoint().getOffset() - imageBase;
-
-                        long callSiteOffset =
-                            fromAddr.getOffset()
-                            - caller.getEntryPoint().getOffset();
-
                         rf.printf(
-                            "    <- %s | Image Offset: 0x%x | Call site: %s (+0x%x)%n",
+                            "    <- %s | Entry: %s | Call: %s%n",
                             caller.getName(),
-                            callerOffset,
-                            fromAddr,
-                            callSiteOffset
+                            caller.getEntryPoint(),
+                            from
                         );
                     }
                 }
@@ -250,31 +254,37 @@ public class AnalyzeKernel extends GhidraScript {
                 rf.println("  [Callees]");
 
                 try {
-                    Set<Function> callees = f.getCalledFunctions(monitor);
+                    Set<Function> callees =
+                        f.getCalledFunctions(monitor);
 
                     for (Function callee : callees) {
-                        long calleeOffset =
-                            callee.getEntryPoint().getOffset() - imageBase;
-
                         rf.printf(
-                            "    -> %s | Address: %s | Image Offset: 0x%x%n",
+                            "    -> %s | Address: %s | Offset: 0x%x%n",
                             callee.getName(),
                             callee.getEntryPoint(),
-                            calleeOffset
+                            callee.getEntryPoint().getOffset()
+                                - imageBase
                         );
                     }
                 } catch (Exception e) {
-                    rf.println("    Could not enumerate callees: " + e.getMessage());
+                    rf.println(
+                        "    Could not enumerate callees: " +
+                        e.getMessage()
+                    );
                 }
             }
         }
 
-        // 5. Decompile selected functions and export assembly.
+        // 6. Decompile EVERY matched function and export its assembly.
         DecompInterface ifc = new DecompInterface();
+
+        int exportedC = 0;
+        int exportedAsm = 0;
+        int failedC = 0;
 
         try {
             if (!ifc.openProgram(currentProgram)) {
-                printerr("Warning: Decompiler could not open the program.");
+                printerr("Decompiler could not open the program.");
                 printerr(ifc.getLastMessage());
                 return;
             }
@@ -285,65 +295,94 @@ public class AnalyzeKernel extends GhidraScript {
                 Function f = matchedFuncs.get(i);
                 String name = f.getName();
 
-                boolean selected =
-                    i == 0 ||
-                    name.equals("prepare_creds") ||
-                    name.equals("commit_creds") ||
-                    name.equals("put_cred_rcu") ||
-                    name.equals("override_creds") ||
-                    name.equals("cred_alloc_blank");
-
-                if (!selected) {
-                    continue;
-                }
-
-                String safeName = name.replaceAll("[^a-zA-Z0-9._-]", "_");
-
-                println("Analyzing function: " + name + " at " + f.getEntryPoint());
-
-                // Export decompiled C, including useful failure diagnostics.
-                File cFile = new File(
-                    outputDir,
-                    safeName + "_decompiled.c"
+                String safeName = name.replaceAll(
+                    "[^a-zA-Z0-9._-]",
+                    "_"
                 );
 
-                try (PrintWriter cf = new PrintWriter(new FileWriter(cFile))) {
+                String prefix = String.format(
+                    "%04d_%s_%s",
+                    i + 1,
+                    safeName,
+                    f.getEntryPoint().toString()
+                );
+
+                println(
+                    "[" + (i + 1) + "/" + matchedFuncs.size() +
+                    "] Processing " + name +
+                    " at " + f.getEntryPoint()
+                );
+
+                // 6A. Decompile to C.
+                File cFile = new File(
+                    outDir,
+                    prefix + "_decompiled.c"
+                );
+
+                try (PrintWriter cf = new PrintWriter(
+                        new FileWriter(cFile))) {
+
                     DecompileResults res =
                         ifc.decompileFunction(f, 120, monitor);
 
-                    if (res != null && res.decompileCompleted()
-                        && res.getDecompiledFunction() != null) {
+                    if (res != null &&
+                        res.decompileCompleted() &&
+                        res.getDecompiledFunction() != null) {
 
-                        cf.println(res.getDecompiledFunction().getC());
-                        println("C output written: " + cFile.getName());
+                        cf.println(
+                            res.getDecompiledFunction().getC()
+                        );
+
+                        exportedC++;
 
                     } else {
                         String reason = res == null
-                            ? "No DecompileResults returned."
+                            ? "Decompiler returned null."
                             : res.getErrorMessage();
 
-                        cf.println("Decompilation failed.");
-                        cf.println("Function: " + f.getName());
-                        cf.println("Address: " + f.getEntryPoint());
+                        cf.println("DECOMPILATION FAILED");
+                        cf.println("Function: " + name);
+                        cf.println(
+                            "Address: " + f.getEntryPoint()
+                        );
                         cf.println("Reason: " + reason);
 
-                        println("Decompiler warning for " + name + ": " + reason);
+                        failedC++;
+
+                        println(
+                            "Decompiler failed for " + name +
+                            ": " + reason
+                        );
                     }
+                } catch (Exception e) {
+                    failedC++;
+
+                    println(
+                        "C export error for " + name +
+                        ": " + e.getMessage()
+                    );
                 }
 
-                // Export disassembly for the function body.
+                // 6B. Export assembly instructions.
                 File asmFile = new File(
-                    outputDir,
-                    safeName + "_asm.txt"
+                    outDir,
+                    prefix + "_asm.txt"
                 );
 
-                try (PrintWriter af = new PrintWriter(new FileWriter(asmFile))) {
-                    af.println("Function: " + f.getName());
-                    af.println("Entry: " + f.getEntryPoint());
-                    af.println("Image Offset: 0x" +
+                try (PrintWriter af = new PrintWriter(
+                        new FileWriter(asmFile))) {
+
+                    af.println("Function: " + name);
+                    af.println(
+                        "Entry: " + f.getEntryPoint()
+                    );
+                    af.println(
+                        "Image Offset: 0x" +
                         Long.toHexString(
-                            f.getEntryPoint().getOffset() - imageBase
-                        ));
+                            f.getEntryPoint().getOffset()
+                                - imageBase
+                        )
+                    );
                     af.println();
 
                     InstructionIterator instIter =
@@ -353,26 +392,56 @@ public class AnalyzeKernel extends GhidraScript {
                         monitor.checkCancelled();
 
                         Instruction inst = instIter.next();
-                        long relOff =
+
+                        long relativeOffset =
                             inst.getAddress().getOffset()
                             - f.getEntryPoint().getOffset();
 
                         af.printf(
-                            "+0x%04x | %s : %s%n",
-                            relOff,
+                            "+0x%x | %s : %s%n",
+                            relativeOffset,
                             inst.getAddress(),
                             inst.toString()
                         );
                     }
-                }
 
-                println("Assembly output written: " + asmFile.getName());
+                    exportedAsm++;
+
+                } catch (Exception e) {
+                    println(
+                        "Assembly export error for " + name +
+                        ": " + e.getMessage()
+                    );
+                }
             }
         } finally {
             ifc.dispose();
         }
 
-        println("Done! Reports saved to " + OUT_DIR);
+        // 7. Write export statistics.
+        File statsFile = new File(outDir, "export_summary.txt");
+
+        try (PrintWriter sf = new PrintWriter(
+                new FileWriter(statsFile))) {
+
+            sf.println("EXPORT SUMMARY");
+            sf.println("==============");
+            sf.println("Query: " + query);
+            sf.println("Matched functions: " + matchedFuncs.size());
+            sf.println("Matched structures: " + matchedStructs.size());
+            sf.println("C exports successful: " + exportedC);
+            sf.println("Assembly exports successful: " + exportedAsm);
+            sf.println("C decompilation failures: " + failedC);
+        }
+
+        println("==================================");
+        println("Analysis finished.");
+        println("Matched functions: " + matchedFuncs.size());
+        println("C exports successful: " + exportedC);
+        println("Assembly exports successful: " + exportedAsm);
+        println("C failures: " + failedC);
+        println("Reports: " + OUT_DIR);
+        println("==================================");
     }
 
     private boolean isAddressQuery(String query) {
@@ -382,32 +451,46 @@ public class AnalyzeKernel extends GhidraScript {
             return true;
         }
 
-        // Also accept full hexadecimal addresses without a 0x prefix.
         return q.matches("[0-9a-fA-F]{8,16}");
+    }
+
+    private Address parseAddress(String query) {
+        String q = query.trim();
+
+        if (q.startsWith("0x") || q.startsWith("0X")) {
+            q = q.substring(2);
+        }
+
+        return currentProgram.getAddressFactory()
+            .getDefaultAddressSpace()
+            .getAddress(q, 16);
     }
 
     private void writeMemoryReport(
         Memory memory,
-        Address imageBaseAddress
+        Address imageBaseAddress,
+        File outDir
     ) throws Exception {
 
-        File file = new File(OUT_DIR, "memory_map.txt");
+        File file = new File(outDir, "memory_map.txt");
 
-        try (PrintWriter out = new PrintWriter(new FileWriter(file))) {
+        try (PrintWriter out = new PrintWriter(
+                new FileWriter(file))) {
+
             out.println("PROGRAM MEMORY MAP");
             out.println("==================");
             out.println("Image Base: " + imageBaseAddress);
             out.println();
 
             for (MemoryBlock block : memory.getBlocks()) {
-                Address start = block.getStart();
-                Address end = block.getEnd();
-
                 out.printf(
-                    "Name: %s%nStart: %s%nEnd: %s%nSize: 0x%x (%d bytes)%nInitialized: %s%nRead: %s%nWrite: %s%nExecute: %s%n%n",
+                    "Name: %s%nStart: %s%nEnd: %s%n" +
+                    "Size: 0x%x (%d bytes)%n" +
+                    "Initialized: %s%nRead: %s%n" +
+                    "Write: %s%nExecute: %s%n%n",
                     block.getName(),
-                    start,
-                    end,
+                    block.getStart(),
+                    block.getEnd(),
                     block.getSize(),
                     block.getSize(),
                     block.isInitialized(),
@@ -417,13 +500,17 @@ public class AnalyzeKernel extends GhidraScript {
                 );
             }
 
-            // Diagnostic for the address seen in the original warning.
-            Address suspect = toAddr("0xffffffc025e88c24");
+            Address suspect = parseAddress(
+                "0xffffffc025e88c24"
+            );
 
-            out.println("DECOMPILER WARNING ADDRESS");
-            out.println("==========================");
+            out.println("PREVIOUS DECOMPILER WARNING ADDRESS");
+            out.println("===================================");
             out.println("Address: " + suspect);
-            out.println("Inside loaded memory: " + memory.contains(suspect));
+            out.println(
+                "Inside loaded memory: " +
+                memory.contains(suspect)
+            );
 
             MemoryBlock block = memory.getBlock(suspect);
 
