@@ -1,56 +1,67 @@
 name: Ghidra Kernel Reverse Engineering
-'on':
+
+on:
   workflow_dispatch:
     inputs:
       search_query:
-        description: Function, symbol, structure, or hexadecimal address
+        description: "Function, symbol, structure, or hexadecimal address"
         required: true
-        default: cred
+        default: "cred"
         type: string
+
       processor:
-        description: Processor architecture
+        description: "Processor architecture"
         required: true
         type: choice
-        default: AARCH64:LE:64:v8A
+        default: "AARCH64:LE:64:v8A"
         options:
-          - AARCH64:LE:64:v8A
-          - x86:LE:64:default
-          - ARM:LE:32:v8
+          - "AARCH64:LE:64:v8A"
+          - "x86:LE:64:default"
+          - "ARM:LE:32:v8"
+
       analysis_timeout:
-        description: Analysis timeout in seconds
+        description: "Analysis timeout in seconds"
         required: true
-        default: '600'
+        default: "600"
         type: string
+
 permissions:
   contents: read
+
 jobs:
   reverse-engineer:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+
     env:
-      GHIDRA_HOME: ${{ runner.temp }}/ghidra
-      PROJECT_DIR: ${{ runner.temp }}/ghidra_project
-      OUT_DIR: ${{ runner.temp }}/ghidra_out
+      GHIDRA_HOME: /tmp/ghidra
+      PROJECT_DIR: /tmp/ghidra_project
+      OUT_DIR: /tmp/ghidra_out
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
       - name: Install dependencies
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y gh unzip xz-utils file
+
       - name: Set up Java 25
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: "25"
+
       - name: Verify Java
         shell: bash
         run: |
           set -euo pipefail
           java -version
           echo "JAVA_HOME=$JAVA_HOME"
+
       - name: Download and install Ghidra
         shell: bash
         env:
@@ -58,8 +69,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          DOWNLOAD_DIR="$RUNNER_TEMP/ghidra_download"
-          EXTRACT_DIR="$RUNNER_TEMP/ghidra_extract"
+          DOWNLOAD_DIR="/tmp/ghidra_download"
+          EXTRACT_DIR="/tmp/ghidra_extract"
 
           mkdir -p "$DOWNLOAD_DIR" "$EXTRACT_DIR"
 
@@ -68,36 +79,46 @@ jobs:
             --pattern 'ghidra_*_PUBLIC_*.zip' \
             --dir "$DOWNLOAD_DIR"
 
-          ARCHIVE="$(find "$DOWNLOAD_DIR" -maxdepth 1 \
-            -type f -name 'ghidra_*_PUBLIC_*.zip' \
-            -print -quit)"
+          mapfile -t ARCHIVES < <(
+            find "$DOWNLOAD_DIR" -maxdepth 1 \
+              -type f -name 'ghidra_*_PUBLIC_*.zip'
+          )
 
-          if [ -z "$ARCHIVE" ]; then
-            echo "::error::Ghidra release ZIP was not downloaded."
+          if [ "${#ARCHIVES[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one Ghidra release ZIP."
+            find "$DOWNLOAD_DIR" -maxdepth 2 -type f -print
             exit 1
           fi
 
+          ARCHIVE="${ARCHIVES[0]}"
           echo "Extracting: $ARCHIVE"
+
           unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
 
-          LAUNCHER="$(find "$EXTRACT_DIR" -type f \
-            -path '*/support/analyzeHeadless' \
-            -print -quit)"
+          mapfile -t LAUNCHERS < <(
+            find "$EXTRACT_DIR" -type f \
+              -path '*/support/analyzeHeadless'
+          )
 
-          if [ -z "$LAUNCHER" ]; then
-            echo "::error::Cannot find Ghidra support/analyzeHeadless."
+          if [ "${#LAUNCHERS[@]}" -ne 1 ]; then
+            echo "::error::Cannot identify Ghidra installation directory."
             find "$EXTRACT_DIR" -maxdepth 5 -type f -print
             exit 1
           fi
 
-          SOURCE_ROOT="${LAUNCHER%/support/analyzeHeadless}"
+          SOURCE_ROOT="${LAUNCHERS[0]%/support/analyzeHeadless}"
 
           mkdir -p "$GHIDRA_HOME"
           cp -a "$SOURCE_ROOT/." "$GHIDRA_HOME/"
           chmod +x "$GHIDRA_HOME/support/analyzeHeadless"
 
-          test -f "$GHIDRA_HOME/support/analyzeHeadless"
+          if [ ! -f "$GHIDRA_HOME/support/analyzeHeadless" ]; then
+            echo "::error::Ghidra installation is incomplete."
+            exit 1
+          fi
+
           echo "Ghidra installed at: $GHIDRA_HOME"
+
       - name: Validate analysis files
         shell: bash
         run: |
@@ -132,6 +153,7 @@ jobs:
 
           echo "=== ELF segments ==="
           readelf -lW "$ELF"
+
       - name: Validate workflow inputs
         shell: bash
         env:
@@ -164,13 +186,14 @@ jobs:
           echo "Search query: $SEARCH_QUERY"
           echo "Processor: $PROCESSOR"
           echo "Timeout: $ANALYSIS_TIMEOUT seconds"
+
       - name: Run Ghidra headless analysis
         shell: bash
         env:
           SEARCH_QUERY: ${{ inputs.search_query }}
           PROCESSOR: ${{ inputs.processor }}
           ANALYSIS_TIMEOUT: ${{ inputs.analysis_timeout }}
-          _JAVA_OPTIONS: '-Xmx4G'
+          _JAVA_OPTIONS: "-Xmx4G"
         run: |
           set -euo pipefail
 
@@ -198,13 +221,13 @@ jobs:
           set -e
 
           cat "$CONSOLE_LOG"
-
           echo "Ghidra exit code: $STATUS"
 
           if [ "$STATUS" -ne 0 ]; then
             echo "::error::Ghidra analysis failed."
             exit "$STATUS"
           fi
+
       - name: Collect diagnostic logs
         if: always()
         shell: bash
@@ -243,19 +266,21 @@ jobs:
             > "$OUT_DIR/warnings.txt" 2>/dev/null || true
 
           exit 0
+
       - name: Upload analysis results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ghidra-kernel-results
-          path: ${{ runner.temp }}/ghidra_out/
+          path: /tmp/ghidra_out/
           if-no-files-found: warn
           retention-days: 14
+
       - name: Upload Ghidra project
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ghidra-kernel-project
-          path: ${{ runner.temp }}/ghidra_project/
+          path: /tmp/ghidra_project/
           if-no-files-found: warn
           retention-days: 7
